@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#151719">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Recline · Mac remote</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main id="remote" class="remote">
+
+
+    <div id="trackpad" class="trackpad" role="application" aria-label="Remote trackpad. One finger to move, tap to click, two fingers to scroll or right click. Flick with two fingers for momentum; touch again to stop. Spread or pinch two fingers to zoom the content under the Mac pointer. Three fingers: up for Mission Control, down for App Exposé, left or right for Spaces." tabindex="0">
+      <span class="pad-corner top-left"></span><span class="pad-corner bottom-right"></span>
+      <div class="pad-hint"><svg viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true"><rect x="9" y="4" width="22" height="32" rx="7" stroke="currentColor" stroke-width="1.5"/><path d="M15 27h10M20 11v9m-3-3 3 3 3-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Room to think.<br>Space to move.</span></div>
+      <span id="gesture-feedback" class="gesture-feedback" role="status" aria-live="polite"></span>
+      <span class="pad-caption">ONE · MOVE &nbsp; / &nbsp; TWO · SCROLL & PINCH</span>
+    </div>
+
+    <div class="control-panel">
+    <header class="header">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="220 160 590 740" width="25" height="27" aria-hidden="true">
+  <title>Recline menu-bar silhouette</title>
+  <path fill="none" stroke="currentColor" stroke-width="42" stroke-linecap="round" stroke-linejoin="round" d="M277 426 C261 426 260 443 266 469 L304 652 C315 700 349 725 408 725 H611 M436 731 V833 M352 852 H523" />
+  <path fill="currentColor" d="M386 366 C351 348 320 372 321 410 C322 451 344 502 367 550 C399 617 449 649 513 651 H595 C610 651 619 664 620 684 L625 789 H672 L670 670 C670 630 648 608 612 599 L528 575 L474 447 C455 399 421 375 386 366 Z" />
+  <path fill="currentColor" d="M491 548 L602 572 C658 567 698 588 705 633 L721 790 H679 L660 664 C658 648 646 641 628 641 H533 Z M626 779 H669 L674 810 L701 830 C714 840 709 854 693 854 H627 C610 854 605 844 611 830 Z M680 779 H721 L729 811 L766 832 C781 841 775 854 759 854 H691 C674 854 669 843 675 829 Z" />
+  <path fill="currentColor" d="M372 343 L381 311 C348 301 325 272 327 240 C329 202 358 179 397 179 C421 179 444 190 452 211 C459 226 458 245 454 257 L468 279 C473 284 470 289 461 291 L464 309 C466 324 457 334 442 335 H427 L422 355 Z" />
+</svg></span><div><h1>recline</h1><p>Your Mac, within reach.</p></div></div>
+      <div id="connection" class="connection" role="status"><span class="dot"></span><span id="status">Not paired</span></div>
+    </header>
+
+    <div class="click-row">
+      <button type="button" data-click="left" class="control" aria-pressed="false" title="Hold while moving on the trackpad to select or drag" disabled><span>Left click</span><span class="subtle" aria-hidden="true">↖</span></button>
+      <button type="button" data-click="right" class="control" disabled><span>Right click</span><span class="subtle" aria-hidden="true">↗</span></button>
+    </div>
+
+    <div class="action-row">
+      <button id="keyboard" type="button" class="primary" aria-expanded="false" aria-controls="typing-row" disabled><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h2m3 0h2m3 0h2M6 12h2m3 0h2m3 0h2M7 15h10"/></svg><span>Keyboard</span></button>
+      <button id="search" type="button" class="control" disabled><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg>Quick search</button>
+    </div>
+
+    <div class="toolbar" role="toolbar" aria-label="Remote keyboard shortcuts">
+    <div class="window-controls" role="group" aria-label="Mac window controls">
+      <button type="button" data-gesture="mission_control" disabled>Mission Control</button>
+      <button type="button" data-gesture="app_expose" disabled>App windows</button>
+      <button type="button" data-gesture="previous_space" disabled>← Space</button>
+      <button type="button" data-gesture="next_space" disabled>Space →</button>
+    </div>
+
+      <button type="button" data-key="enter" disabled>Return <span aria-hidden="true">↵</span></button>
+      <button type="button" data-key="backspace" aria-label="Backspace" disabled>⌫</button>
+      <button type="button" data-key="escape" disabled>esc</button>
+      <button type="button" data-key="tab" disabled>tab ⇥</button>
+      <span class="divider"></span>
+      <button type="button" data-key="left" aria-label="Left arrow" disabled>←</button>
+      <button type="button" data-key="up" aria-label="Up arrow" disabled>↑</button>
+      <button type="button" data-key="down" aria-label="Down arrow" disabled>↓</button>
+      <button type="button" data-key="right" aria-label="Right arrow" disabled>→</button>
+      <span class="divider"></span>
+      <button type="button" data-shortcut="l" aria-label="Command L, address bar" disabled>⌘ L</button>
+      <button type="button" data-shortcut="t" aria-label="Command T, new tab" disabled>⌘ T</button>
+      <button type="button" data-shortcut="w" aria-label="Command W, close tab" disabled>⌘ W</button>
+      <button type="button" data-shortcut="c" aria-label="Command C, copy" disabled>⌘ C</button>
+      <button type="button" data-shortcut="v" aria-label="Command V, paste" disabled>⌘ V</button>
+      <button type="button" data-shortcut="z" aria-label="Command Z, undo" disabled>⌘ Z</button>
+    </div>
+
+    <div id="typing-row" class="typing-row" hidden>
+      <label for="typing">LIVE INPUT <span>Typing goes straight to your Mac</span></label>
+      <div class="typing-controls"><textarea id="typing" rows="1" aria-label="Type live on your Mac. Edit only at the end." autocapitalize="sentences" autocorrect="on" autocomplete="off" spellcheck="true" enterkeyhint="enter" maxlength="4096" disabled></textarea><button id="reset-buffer" type="button" aria-label="Reset typing buffer after changing focus on the Mac" disabled>↺</button></div>
+    </div>
+
+    <footer class="footer">
+      <details id="settings"><summary>Settings <span aria-hidden="true">⌁</span></summary><div class="settings-content"><label for="sensitivity">Cursor sensitivity <output id="sensitivity-value" for="sensitivity">1.5×</output></label><input id="sensitivity" type="range" min="0.5" max="3.5" step="0.1" value="1.5"><label for="horizontal-gesture">Two-finger horizontal swipe</label><select id="horizontal-gesture"><option value="pages">Pages · Back / Forward</option><option value="scroll">Scroll · Horizontal movement</option></select><button id="forget" type="button">Disconnect & forget pairing</button><p>Trusted Wi-Fi only. HTTP traffic is unencrypted.</p></div></details>
+      <span id="notice" class="notice" role="status">Local connection. No cloud.</span>
+    </footer>
+    </div>
+  </main>
+
+  <section id="pairing" class="pairing" aria-labelledby="pair-title">
+    <form id="pair-form" class="pair-card">
+      <span class="eyebrow">IPHONE → MAC</span>
+      <h2 id="pair-title">Settle in.<br>Stay in control.</h2>
+      <p>Scan the QR code in Recline, or enter the six-digit code shown on your Mac.</p>
+      <label for="code">Pairing code</label>
+      <input id="code" name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="off" placeholder="000000" required>
+      <button id="pair-button" type="submit" class="primary">Connect to Mac <span aria-hidden="true">↗</span></button>
+      <p id="pair-error" class="pair-error" role="alert"></p>
+      <small>Use the current QR from your Mac.<br>For HTTPS, install its certificate and enable full trust.</small>
+    </form>
+  </section>
+</body>
+</html>
