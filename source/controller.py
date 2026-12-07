@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import sys
+import time
 from collections import deque
+
+from scroll_target import horizontal_scrollable
 
 
 KEY_CODES = {
@@ -40,6 +43,9 @@ class MockInputController:
     def scroll(self, dx, dy, phase=None):
         self.calls.append(("scroll", dx, dy) if phase is None else ("scroll", dx, dy, phase))
 
+    def pan(self, dx, dy, phase):
+        self.calls.append(("pan", dx, dy, phase))
+
     def insert_text(self, text):
         self.calls.append(("text", text))
 
@@ -65,12 +71,14 @@ class MacInputController:
             raise RuntimeError("Native input requires macOS. Use --dry-run elsewhere.")
         try:
             import Quartz
+            import ApplicationServices
             from ApplicationServices import AXIsProcessTrusted
         except ImportError as exc:
             raise RuntimeError("Install requirements first: ./start.sh") from exc
         if not AXIsProcessTrusted():
             raise RuntimeError(ACCESSIBILITY_HELP)
         self.q = Quartz
+        self.ax = ApplicationServices
         # Private state prevents physical modifier keys contaminating synthetic text.
         self.source = self._created(Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStatePrivate))
         # Dock's global Control-Arrow hotkeys need the system keyboard state.
@@ -171,6 +179,37 @@ class MacInputController:
         self._post(event)
         self.momentum = phase.startswith("momentum_")
         self.scrolling = phase not in {"ended", "momentum_ended"}
+
+    def _horizontal_scrollable(self):
+        return horizontal_scrollable(self.ax, self._position())
+
+    def pan(self, dx, dy, phase):
+        """Route an automatic horizontal gesture once, including its momentum."""
+        if phase == "began":
+            if getattr(self, "scrolling", False):
+                self.scroll(0, 0, "momentum_ended" if getattr(self, "momentum", False) else "ended")
+            self.pan_state = {
+                "mode": "pages" if self._horizontal_scrollable() is False else "scroll",
+                "x": 0, "start": time.monotonic(), "sent": False, "ended": False,
+            }
+        state = getattr(self, "pan_state", None)
+        if state is None:
+            return
+        if phase == "changed" and state["ended"]:
+            return
+        if phase.startswith("momentum_") and not state["ended"]:
+            return
+        if state["mode"] == "scroll":
+            self.scroll(dx, dy, phase)
+        elif phase in {"began", "changed"} and not state["sent"]:
+            state["x"] += dx
+            if abs(state["x"]) >= 48 and time.monotonic() - state["start"] <= 1.2:
+                state["sent"] = True
+                self.gesture("back" if state["x"] > 0 else "forward")
+        if phase == "ended":
+            state["ended"] = True
+        elif phase == "momentum_ended":
+            self.pan_state = None
 
     def _keyboard(self, code, down, flags=0, text=None, source=None):
         q = self.q
@@ -276,6 +315,7 @@ class MacInputController:
 
     def release_all(self):
         # Release only state owned by this controller, never the user's hardware.
+        self.pan_state = None
         failed = False
         if getattr(self, "magnifying", False):
             try:

@@ -40,6 +40,18 @@ class ValidationTests(unittest.TestCase):
         for phase in ["began", "ended", "cancelled"]:
             validate_event({**base, "delta": 0, "phase": phase}, "e", 1, 10000)
 
+    def test_auto_pan_requires_valid_phase_deltas_and_exact_fields(self):
+        base = {"type": "pan", "epoch": "e", "seq": 1, "at": 10000, "dx": 15, "dy": 0, "phase": "began"}
+        for phase in ["began", "changed", "ended", "momentum_began", "momentum_changed", "momentum_ended"]:
+            validate_event({**base, "phase": phase}, "e", 1, 10000)
+        for changes in [{"phase": []}, {"phase": "cancelled"}, {"dx": 201}, {"dy": True},
+                        {"dx": float("nan")}, {"target": "arbitrary"}, {"seq": 2}]:
+            with self.subTest(changes=changes), self.assertRaises(InvalidInput):
+                validate_event({**base, **changes}, "e", 1, 10000)
+        del base["phase"]
+        with self.assertRaises(InvalidInput):
+            validate_event(base, "e", 1, 10000)
+
     def test_unicode_and_control_characters(self):
         base = {"type": "edit", "epoch": "e", "seq": 1, "at": 10000, "delete": 1, "text": "👩🏽‍💻 é\n你好"}
         validate_event(base, "e", 1, 10000)
@@ -143,7 +155,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         await ws.send_json({"type": "auth", "token": token})
         ready = await ws.receive_json(timeout=2)
         self.assertEqual(ready["type"], "ready")
-        self.assertEqual(ready["protocol"], 4)
+        self.assertEqual(ready["protocol"], 5)
         return ws, ready["epoch"], token
 
     async def event(self, ws, epoch, seq=1, **payload):
@@ -236,6 +248,22 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("text", "the 👩🏽‍💻"), self.controller.calls)
         self.assertEqual(list(self.controller.calls).count(("key", "backspace")), 5)
         self.assertEqual(self.controller.calls[-1], ("shortcut", "l"))
+
+    async def test_auto_pan_dispatch_acknowledgements_and_duplicate_rejection(self):
+        ws, epoch, _ = await self.authenticated()
+        for seq, phase in enumerate(["began", "changed", "ended", "momentum_began", "momentum_ended"], 1):
+            result = await self.event(ws, epoch, seq, type="pan", dx=10, dy=0, phase=phase)
+            self.assertEqual(json.loads(result.data), {"type": "ack", "seq": seq})
+            self.assertIn(("pan", 10, 0, phase), self.controller.calls)
+        result = await self.event(ws, epoch, 5, type="pan", dx=10, dy=0, phase="began")
+        self.assertEqual(result.data, 1008)
+        self.assertEqual(sum(call[0] == "pan" for call in self.controller.calls), 5)
+
+    async def test_auto_pan_requires_authentication(self):
+        ws = await self.client.ws_connect("/ws", headers=self.origin)
+        await ws.send_json({"type": "pan", "dx": 100, "dy": 0, "phase": "began"})
+        self.assertEqual((await ws.receive(timeout=2)).data, 4001)
+        self.assertFalse(any(call[0] == "pan" for call in self.controller.calls))
 
     async def test_duplicate_sequence_never_replays(self):
         ws, epoch, _ = await self.authenticated()

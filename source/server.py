@@ -154,7 +154,7 @@ def validate_event(message, epoch, next_seq, now_ms):
     extra = {
         "move": {"dx", "dy"}, "scroll": {"dx", "dy"}, "click": {"button"}, "button": {"button", "state", "count"},
         "edit": {"delete", "text"}, "key": {"key"}, "shortcut": {"key"}, "gesture": {"action"},
-        "magnify": {"delta", "phase"},
+        "magnify": {"delta", "phase"}, "pan": {"dx", "dy", "phase"},
     }.get(kind)
     if extra is None:
         raise InvalidInput("Unknown event")
@@ -162,9 +162,10 @@ def validate_event(message, epoch, next_seq, now_ms):
         extra = extra | {"count"}
     if kind == "scroll" and "phase" in message:
         extra = extra | {"phase"}
+    fields(message, common | extra)
+    if kind == "pan" or (kind == "scroll" and "phase" in message):
         if type(message["phase"]) is not str or message["phase"] not in {"began", "changed", "ended", "momentum_began", "momentum_changed", "momentum_ended"}:
             raise InvalidInput("Unknown scroll phase")
-    fields(message, common | extra)
     if message["epoch"] != epoch or integer(message["seq"], 1, 2**53 - 1) != next_seq:
         raise InvalidInput("Out-of-sequence input")
     number(message["at"], now_ms - 2000, now_ms + 1000)
@@ -174,7 +175,7 @@ def validate_event(message, epoch, next_seq, now_ms):
             raise InvalidInput("Unknown magnification phase")
         if message["phase"] != "changed" and message["delta"] != 0:
             raise InvalidInput("Magnification boundaries must have zero delta")
-    if kind in {"move", "scroll"}:
+    if kind in {"move", "scroll", "pan"}:
         limit = 500 if kind == "move" else 200
         number(message["dx"], -limit, limit)
         number(message["dy"], -limit, limit)
@@ -214,6 +215,8 @@ def dispatch(controller, message):
     elif kind == "scroll":
         args = (message["dx"], message["dy"])
         controller.scroll(*args, message["phase"]) if "phase" in message else controller.scroll(*args)
+    elif kind == "pan":
+        controller.pan(message["dx"], message["dy"], message["phase"])
     elif kind == "gesture":
         controller.gesture(message["action"])
     elif kind == "magnify":
@@ -307,7 +310,7 @@ async def websocket(request):
         next_seq = 1
         pinching = False
         messages, work = Bucket(150, 200), Bucket(300, 500)
-        await ws.send_json({"type": "ready", "epoch": epoch, "time": int(time.time() * 1000), "protocol": 4})
+        await ws.send_json({"type": "ready", "epoch": epoch, "time": int(time.time() * 1000), "protocol": 5})
         while not ws.closed:
             try:
                 incoming = await asyncio.wait_for(ws.receive(), timeout=20)

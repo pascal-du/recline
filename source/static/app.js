@@ -24,15 +24,14 @@ let serverProtocol = 0;
 const gestureNames = { mission_control: "Mission Control", app_expose: "App windows", next_space: "Next Space", previous_space: "Previous Space", back: "Back", forward: "Forward", magnify: "Pinch zoom" };
 function gestureFeedback(text) { $("gesture-feedback").textContent = text; }
 let composing = false, cancelledComposition = false, compositionTimer = null;
-let sensitivity = 1.5, horizontalMode = "pages";
+let sensitivity = 1.5, horizontalMode = "auto", oneFingerScroll = false;
 const points = new Map();
 let momentum = null, leftHold = null, tapSeries = null;
 const leftButton = document.querySelector("[data-click=left]");
 let gesture = null, frame = null, motion = { dx: 0, dy: 0 };
 
-function status(label, online = false) {
+function status(label) {
   $("status").textContent = label;
-  $("connection").classList.toggle("online", online);
 }
 function notice(text) { $("notice").textContent = text; }
 function saveToken(value) {
@@ -83,7 +82,7 @@ function send(event) {
   }
   if (!["move", "button", "click"].includes(event.type) && leftHold) releaseLeft(true);
   if (event.type !== "click" && event.type !== "button" && event.type !== "ping") tapSeries = null;
-  if (event.type !== "scroll") stopMomentum();
+  if (!["scroll", "pan"].includes(event.type)) stopMomentum();
   if (!ready || socket?.readyState !== WebSocket.OPEN || document.hidden) return false;
   if (socket.bufferedAmount > 16384 || pending.size >= 120) {
     disconnectForSafety("Connection slowed. Unsent input discarded.");
@@ -132,7 +131,7 @@ function connect() {
       pending.clear(); gesturePending.clear(); clearGestures(); resetText();
       composing = false;
       retries = 0;
-      enable(true); status("Connected", true);
+      enable(true); status("Connected");
       $("pairing").hidden = true;
       $("code").value = "";
       notice("Connected. New typing buffer.");
@@ -221,6 +220,7 @@ function flushMotion() {
   const dx = Math.max(-500, Math.min(500, motion.dx));
   const dy = Math.max(-500, Math.min(500, motion.dy));
   if (dx || dy) send({ type: "move", dx, dy });
+  flushOneFinger();
   flushTwoFinger();
   flushThreeFinger();
   motion.dx = motion.dy = 0;
@@ -254,6 +254,7 @@ function holdLeft(event) {
   if (!ready || leftHold || (event.pointerType === "mouse" && event.button !== 0)) return;
   if (serverProtocol < 3) { gestureFeedback("Restart the Mac server, then reload, to hold and drag."); return; }
   stopMomentum(); flushMotion(); resetText("Left button held. Move on the trackpad to select.");
+  endScroll();
   const hold = { pointerId: event.pointerId, count: nextClickCount("left") };
   leftHold = hold;
   if (gesture) gesture.usedButton = true;
@@ -275,12 +276,12 @@ function stopMomentum() {
   momentum = null;
   if (!glide) return;
   cancelAnimationFrame(glide.frame);
-  if (glide.started) send({ type: "scroll", dx: 0, dy: 0, phase: "momentum_ended" });
+  if (glide.started) send({ type: glide.type, dx: 0, dy: 0, phase: "momentum_ended" });
 }
-function startMomentum(samples) {
+function startMomentum(samples, type = "scroll") {
   const now = performance.now(), velocity = releaseVelocity(samples, now);
   if (!ready || Math.hypot(velocity.vx, velocity.vy) < 0.05) return;
-  const glide = { ...velocity, last: now, start: now, started: false, frame: null };
+  const glide = { ...velocity, type, last: now, start: now, started: false, frame: null };
   momentum = glide;
   function tick(time) {
     if (momentum !== glide) return;
@@ -292,7 +293,7 @@ function startMomentum(samples) {
     const phase = glide.started ? "momentum_changed" : "momentum_began";
     // Mark before send: congestion/disconnect cleanup can re-enter stopMomentum.
     glide.started = true;
-    if (!send({ type: "scroll", dx: step.dx, dy: step.dy, phase })) { stopMomentum(); return; }
+    if (!send({ type: glide.type, dx: step.dx, dy: step.dy, phase })) { stopMomentum(); return; }
     glide.vx = step.vx; glide.vy = step.vy; glide.last = time;
     if (Math.hypot(step.vx, step.vy) < 0.02) { stopMomentum(); return; }
     glide.frame = requestAnimationFrame(tick);
@@ -302,7 +303,7 @@ function startMomentum(samples) {
 function endScroll() {
   if (!gesture?.scrollStarted) return;
   gesture.scrollStarted = false;
-  send({ type: "scroll", dx: 0, dy: 0, phase: "ended" });
+  send({ type: gesture.scrollType || "scroll", dx: 0, dy: 0, phase: "ended" });
 }
 function endMagnify(cancelled = false) {
   if (!gesture?.pinchStarted) return;
@@ -363,13 +364,13 @@ function flushTwoFinger() {
     return;
   }
   const totalX = current.x - g.twoStart.x, totalY = current.y - g.twoStart.y;
-  if (g.horizontal === "pages") {
+  if (g.horizontal === "pages" || g.horizontal === "auto") {
     if (!g.axis) {
       if (Math.abs(totalX) >= 8 && Math.abs(totalX) > Math.abs(totalY) * 1.35) g.axis = "x";
       else if (Math.abs(totalY) >= 8 && Math.abs(totalY) > Math.abs(totalX) * 1.35) g.axis = "y";
       else return;
     }
-    if (g.axis === "x") {
+    if (g.axis === "x" && g.horizontal === "pages") {
       if (!g.swipeSent && Math.abs(totalX) >= 48 && performance.now() - g.twoAt <= 1200) {
         g.moved = true;
         if (gestureAction(totalX > 0 ? "back" : "forward")) g.swipeSent = true;
@@ -378,7 +379,8 @@ function flushTwoFinger() {
     }
   }
   if (!g.scrollStarted && Math.hypot(current.x - g.twoStart.x, current.y - g.twoStart.y) < 4) return;
-  const dx = g.horizontal === "pages" ? 0 : Math.max(-200, Math.min(200, current.x - g.twoLast.x));
+  const vertical = g.axis === "y" && ["pages", "auto"].includes(g.horizontal);
+  const dx = vertical ? 0 : Math.max(-200, Math.min(200, current.x - g.twoLast.x));
   const dy = Math.max(-200, Math.min(200, current.y - g.twoLast.y));
   if (!dx && !dy) return;
   const last = g.samples.at(-1);
@@ -389,18 +391,45 @@ function flushTwoFinger() {
   g.samples.push({ ...current, t: now });
   g.samples = g.samples.filter(sample => sample.t >= now - 120).slice(-16);
   g.moved = true;
-  if (send({ type: "scroll", dx, dy, phase: g.scrollStarted ? "changed" : "began" })) {
+  g.scrollType = g.horizontal === "auto" && g.axis === "x" ? "pan" : "scroll";
+  if (send({ type: g.scrollType, dx, dy, phase: g.scrollStarted ? "changed" : "began" })) {
     g.scrollStarted = g.didScroll = true;
   }
   g.twoLast = current;
+}
+function flushOneFinger() {
+  const g = gesture;
+  if (!g?.singleScroll || g.usedButton || g.ending || g.cancelled || g.fingers !== 1 || points.size !== 1) return;
+  const current = center();
+  if (!g.scrollStarted && Math.hypot(current.x - g.singleStart.x, current.y - g.singleStart.y) <= 6) return;
+  const dx = Math.max(-200, Math.min(200, current.x - g.singleLast.x));
+  const dy = Math.max(-200, Math.min(200, current.y - g.singleLast.y));
+  if (!dx && !dy) return;
+  const last = g.samples.at(-1), previous = g.samples.at(-2);
+  if (previous && (last.x - previous.x) * dx + (last.y - previous.y) * dy < 0) g.samples = [last];
+  const now = performance.now();
+  g.samples.push({ ...current, t: now });
+  g.samples = g.samples.filter(sample => sample.t >= now - 120).slice(-16);
+  g.moved = true;
+  if (send({ type: "scroll", dx, dy, phase: g.scrollStarted ? "changed" : "began" })) {
+    g.scrollStarted = g.didScroll = true;
+  }
+  g.singleLast = current;
 }
 function beginPoint(event) {
   event.preventDefault();
   if (!ready || (event.pointerType === "mouse" && event.button !== 0)) return;
   stopMomentum();
+  // Close a one-finger scroll before classifying the new two-finger gesture.
+  if (points.size === 1 && gesture?.singleScroll) endScroll();
   if (!(useTouchEvents && event.pointerType === "touch")) pad.setPointerCapture(event.pointerId);
   points.set(event.pointerId, { x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY });
-  if (!gesture) gesture = { start: performance.now(), fingers: 1, moved: false, ending: false };
+  if (!gesture) gesture = {
+    start: performance.now(), fingers: 1, moved: false, ending: false,
+    singleScroll: oneFingerScroll && event.pointerType === "touch",
+    singleStart: center(), singleLast: center(),
+    samples: [{ ...center(), t: performance.now() }],
+  };
   if (leftHold) gesture.usedButton = true;
   gesture.fingers = Math.max(gesture.fingers, points.size);
   gesture.last = center();
@@ -414,6 +443,10 @@ function beginPoint(event) {
     gesture.samples = [{ ...gesture.twoStart, t: performance.now() }];
     gesture.scrollStarted = gesture.didScroll = false;
     gesture.horizontal = horizontalMode; gesture.twoAt = performance.now(); gesture.axis = null;
+    if (gesture.horizontal === "auto" && serverProtocol < 5) {
+      gesture.horizontal = "scroll";
+      gestureFeedback("Update/restart Recline, then reload, for automatic scroll/navigation.");
+    }
   } else if (points.size > 2) {
     endScroll();
     endMagnify(true);
@@ -445,7 +478,9 @@ function movePoint(event) {
   if (points.size === 2) { queueFrame(); return; }
   if (!gesture.moved) return;
   if (points.size === 1 && gesture.fingers === 1) {
-    motion.dx += dx * sensitivity; motion.dy += dy * sensitivity;
+    if (!gesture.singleScroll || gesture.usedButton) {
+      motion.dx += dx * sensitivity; motion.dy += dy * sensitivity;
+    }
   }
   queueFrame();
 }
@@ -456,8 +491,8 @@ function endPointer(event, cancelled = false) {
     const point = points.get(event.pointerId);
     point.x = event.clientX; point.y = event.clientY;
   }
-  // Flush the last complete two-finger sample before removing either point.
-  if (!cancelled && (points.size === 2 || points.size === 3)) flushMotion();
+  // Flush the final scroll/pinch/swipe sample before removing a contact.
+  if (!cancelled && (gesture.singleScroll || points.size === 2 || points.size === 3)) flushMotion();
   if (!gesture) return;
   endScroll();
   endMagnify(cancelled);
@@ -469,12 +504,13 @@ function endPointer(event, cancelled = false) {
   if (points.size) { gesture.last = center(); return; }
   const tap = !gesture.usedButton && !gesture.moved && performance.now() - gesture.start < 280;
   const fingers = gesture.fingers;
-  let samples = !gesture.usedButton && fingers === 2 && gesture.didScroll && !gesture.cancelled ? gesture.samples : null;
-  if (samples && gesture.horizontal === "pages") samples = samples.map(sample => ({ ...sample, x: 0 }));
+  let samples = !gesture.usedButton && (fingers === 2 || (fingers === 1 && gesture.singleScroll)) && gesture.didScroll && !gesture.cancelled ? gesture.samples : null;
+  if (samples && fingers === 2 && gesture.axis === "y" && ["pages", "auto"].includes(gesture.horizontal)) samples = samples.map(sample => ({ ...sample, x: 0 }));
+  const scrollType = gesture.scrollType || "scroll";
   gesture = null; pad.classList.remove("active");
   if (tap && fingers <= 2) click(fingers === 2 ? "right" : "left");
   else flushMotion();
-  if (samples) startMomentum(samples);
+  if (samples) startMomentum(samples, scrollType);
 }
 // Use complete TouchEvent batches on iPhone, without processing the matching
 // PointerEvents a second time. Mouse/pen keep the PointerEvent path.
@@ -681,16 +717,30 @@ function updateSensitivity() {
 }
 $("sensitivity").addEventListener("input", updateSensitivity);
 try {
-  const storedMode = localStorage.getItem("recline-horizontal");
-  if (["pages", "scroll"].includes(storedMode)) horizontalMode = storedMode;
+  const storedMode = localStorage.getItem("recline-horizontal-mode");
+  if (["auto", "pages", "scroll"].includes(storedMode)) horizontalMode = storedMode;
 } catch { /* Optional setting. */ }
 $("horizontal-gesture").value = horizontalMode;
 $("horizontal-gesture").addEventListener("change", () => {
   clearGestures();
-  horizontalMode = $("horizontal-gesture").value === "scroll" ? "scroll" : "pages";
-  try { localStorage.setItem("recline-horizontal", horizontalMode); } catch { /* Optional. */ }
-  notice(horizontalMode === "pages" ? "Two fingers: right = Back, left = Forward." : "Two fingers: horizontal scrolling with momentum.");
+  const mode = $("horizontal-gesture").value;
+  horizontalMode = ["pages", "scroll"].includes(mode) ? mode : "auto";
+  try { localStorage.setItem("recline-horizontal-mode", horizontalMode); } catch { /* Optional. */ }
+  notice(horizontalMode === "auto" ? "Two fingers: scroll over horizontal scroll areas; Back/Forward elsewhere." : horizontalMode === "pages" ? "Two fingers: right = Back, left = Forward." : "Two fingers: horizontal scrolling with momentum.");
 });
+try { oneFingerScroll = localStorage.getItem("recline-one-finger-scroll") === "true"; } catch { /* Optional setting. */ }
+function updateOneFingerScroll() {
+  $("one-finger-scroll").setAttribute("aria-checked", String(oneFingerScroll));
+  $("pad-caption").textContent = `ONE · ${oneFingerScroll ? "SCROLL" : "MOVE"}  /  TWO · SCROLL & PINCH`;
+  pad.setAttribute("aria-label", `Remote trackpad. One finger to ${oneFingerScroll ? "scroll; hold Left click to move and drag" : "move"}, tap to click. Two fingers to scroll or right click. Flick to scroll with momentum; touch again to stop. Spread or pinch two fingers to zoom. Three fingers: up for Mission Control, down for App Exposé, left or right for Spaces.`);
+}
+$("one-finger-scroll").addEventListener("click", () => {
+  clearGestures();
+  oneFingerScroll = !oneFingerScroll;
+  try { localStorage.setItem("recline-one-finger-scroll", String(oneFingerScroll)); } catch { /* Optional. */ }
+  updateOneFingerScroll();
+});
+updateOneFingerScroll();
 updateSensitivity(); viewport(); resetText();
 if (scannedLink) {
   saveToken(null);

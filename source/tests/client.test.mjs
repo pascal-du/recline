@@ -142,13 +142,17 @@ async function harness(horizontal = "scroll", touchInput = false, options = {}) 
     close(code = 1000) { this.readyState = 3; this.emit("close", { code }); }
     open() {
       this.readyState = 1; this.emit("open");
-      this.emit("message", { data: JSON.stringify({ type: "ready", epoch: `epoch-${FakeSocket.instances.length}`, time: Date.now(), protocol: 4 }) });
+      this.emit("message", { data: JSON.stringify({ type: "ready", epoch: `epoch-${FakeSocket.instances.length}`, time: Date.now(), protocol: 5 }) });
     }
   }
   const storage = new Map([["recline-token", "test-token"]]);
   install("document", doc); install("window", win); install("location", { protocol: options.protocol || "http:", host: "127.0.0.1:8765", hash: options.hash || "", pathname: "/", search: "" });
   install("sessionStorage", { getItem: key => storage.get(key), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) });
-  install("localStorage", { getItem: key => key === "recline-horizontal" ? horizontal : null, setItem() {} });
+  const preferences = new Map([["recline-horizontal-mode", horizontal], ["recline-one-finger-scroll", options.oneFingerScroll || "false"]]);
+  install("localStorage", {
+    getItem: key => { if (options.storageDenied) throw new Error("Storage denied"); return preferences.get(key) ?? null; },
+    setItem: (key, value) => { if (options.storageDenied) throw new Error("Storage denied"); preferences.set(key, value); },
+  });
   install("WebSocket", FakeSocket);
   if (options.hash) install("fetch", async (url, init) => {
     pairRequests.push({ url, code: JSON.parse(init.body).code, historyCleared: location.hash === "" });
@@ -163,7 +167,7 @@ async function harness(horizontal = "scroll", touchInput = false, options = {}) 
   for (let i = 0; i < 6; i++) await Promise.resolve();
   if (FakeSocket.instances[0]) FakeSocket.instances[0].open();
   return {
-    get, doc, FakeSocket, intervals, historyChanges, pairRequests,
+    get, doc, FakeSocket, intervals, historyChanges, pairRequests, preferences,
     get socket() { return FakeSocket.instances.at(-1); },
     events() { return this.socket.sent.filter(message => !["auth", "ping"].includes(message.type)); },
     input(text, detail = {}) {
@@ -478,9 +482,9 @@ test("three-finger jitter, diagonal, isolated finger, timeout, cancellation and 
   }
 });
 
-test("Pages is the default: right swipes Back, left Forward, once per gesture", async () => {
+test("Pages override: right swipes Back, left Forward, once per gesture", async () => {
   for (const [dx, action] of [[70, "back"], [-70, "forward"]]) {
-    const h = await harness(null);
+    const h = await harness("pages");
     try {
       assert.equal(h.get("horizontal-gesture").value, "pages");
       const swipe = swipeTouches(h, 2);
@@ -887,4 +891,235 @@ test("pinch state is discarded across disconnect and backgrounding",async()=>{
     gesture.move(50,250); gesture.end(50,250);
     assert.equal(h.events().length,0);
   } finally {h.restore();}
+});
+
+const singlePoint = (x, y) => ({ pointerId: 1, pointerType: "touch", clientX: x, clientY: y });
+function singleFlick(h) {
+  const pad = h.get("trackpad");
+  pad.emit("pointerdown", singlePoint(100, 100));
+  for (const [x, y] of [[120, 110], [140, 120]]) {
+    pad.emit("pointermove", singlePoint(x, y)); h.frame();
+  }
+  pad.emit("pointerup", singlePoint(140, 120));
+}
+
+test("one-finger switch scrolls both axes even with two-finger Pages enabled, and restores cursor movement", async () => {
+  const h = await harness("pages");
+  try {
+    const button = h.get("one-finger-scroll"), pad = h.get("trackpad");
+    assert.equal(button.attributes.get("aria-checked"), "false");
+    button.emit("click");
+    assert.equal(button.attributes.get("aria-checked"), "true");
+    for (const [dx, dy] of [[25, 0], [0, -25], [15, 20]]) {
+      const before = h.events().length;
+      pad.emit("pointerdown", singlePoint(100, 100));
+      pad.emit("pointermove", singlePoint(100 + dx, 100 + dy)); h.frame();
+      pad.emit("pointerup", singlePoint(100 + dx, 100 + dy));
+      assert.deepEqual(h.events().slice(before).map(e => [e.type, e.dx, e.dy, e.phase]), [
+        ["scroll", dx, dy, "began"], ["scroll", 0, 0, "ended"],
+      ]);
+    }
+    button.emit("click");
+    pad.emit("pointerdown", singlePoint(100, 100));
+    pad.emit("pointermove", singlePoint(120, 110)); h.frame();
+    pad.emit("pointerup", singlePoint(120, 110));
+    assert.equal(h.events().at(-1).type, "move");
+    assert.equal(h.events().at(-1).dx, 30);
+    assert.equal(h.events().at(-1).dy, 15);
+    assert.equal(button.attributes.get("aria-checked"), "false");
+  } finally { h.restore(); }
+});
+
+test("one-finger scroll preserves taps and flushes Safari's final touch without duplicate pointer input", async () => {
+  const h = await harness("pages", true, { oneFingerScroll: "true" });
+  try {
+    const pad = h.get("trackpad"), start = touch(1, 100, 100), jitter = touch(1, 103, 102);
+    pad.emit("touchstart", { touches: [start], changedTouches: [start] });
+    pad.emit("touchmove", { touches: [jitter], changedTouches: [jitter] }); h.frame();
+    pad.emit("touchend", { touches: [], changedTouches: [jitter] });
+    assert.deepEqual(h.events().map(e => [e.type, e.button]), [["click", "left"]]);
+    const before = h.events().length, end = touch(1, 145, 120);
+    pad.emit("pointerdown", singlePoint(100, 100));
+    pad.emit("touchstart", { touches: [start], changedTouches: [start] });
+    pad.emit("touchend", { touches: [], changedTouches: [end] });
+    pad.emit("pointerup", singlePoint(145, 120)); h.frame();
+    assert.deepEqual(h.events().slice(before).map(e => [e.type, e.phase, e.dx, e.dy]), [
+      ["scroll", "began", 45, 20], ["scroll", "ended", 0, 0],
+    ]);
+  } finally { h.restore(); }
+});
+
+test("one-finger momentum runs on both axes and switching modes stops it", async () => {
+  const h = await harness("pages", false, { oneFingerScroll: "true" });
+  try {
+    singleFlick(h); h.frame();
+    const first = h.events().at(-1);
+    assert.equal(first.phase, "momentum_began");
+    assert.ok(first.dx > 0 && first.dy > 0);
+    h.frame();
+    assert.ok(h.events().at(-1).dx < first.dx && h.events().at(-1).dy < first.dy);
+    h.get("one-finger-scroll").emit("click");
+    assert.equal(h.events().at(-1).phase, "momentum_ended");
+    const count = h.events().length; h.frame();
+    assert.equal(h.events().length, count);
+    assert.equal(h.frameCount, 0);
+  } finally { h.restore(); }
+});
+
+test("mode changes, cancellation and reconnect discard unfinished one-finger scrolling", async () => {
+  for (const action of ["switch", "pointercancel", "lostpointercapture", "background"]) {
+    const h = await harness("pages", false, { oneFingerScroll: "true" });
+    try {
+      const pad = h.get("trackpad");
+      pad.emit("pointerdown", singlePoint(100, 100));
+      pad.emit("pointermove", singlePoint(120, 110)); h.frame();
+      pad.emit("pointermove", singlePoint(140, 120)); // Unsent delta.
+      if (action === "switch") h.get("one-finger-scroll").emit("click");
+      else if (action === "background") {
+        h.doc.hidden = true; h.doc.emit("visibilitychange");
+        h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
+      } else pad.emit(action, singlePoint(140, 120));
+      const count = h.events().length;
+      pad.emit("pointerup", singlePoint(140, 120)); h.frame();
+      assert.equal(h.events().length, count);
+      assert.equal(h.frameCount, 0);
+      assert.ok(h.events().every(e => e.type === "scroll" && !e.phase.startsWith("momentum_")));
+    } finally { h.restore(); }
+  }
+});
+
+test("adding a second finger ends single scroll before pinch and never resumes scroll with the remaining finger", async () => {
+  const h = await harness("pages", false, { oneFingerScroll: "true" });
+  try {
+    const pad = h.get("trackpad"), second = x => ({ ...singlePoint(x, 120), pointerId: 2 });
+    pad.emit("pointerdown", singlePoint(100, 100));
+    pad.emit("pointermove", singlePoint(100, 120)); h.frame();
+    pad.emit("pointerdown", second(200));
+    assert.deepEqual(h.events().map(e => e.phase), ["began", "ended"]);
+    pad.emit("pointermove", singlePoint(80, 120)); pad.emit("pointermove", second(220)); h.frame();
+    pad.emit("pointerup", second(220));
+    const count = h.events().length;
+    pad.emit("pointermove", singlePoint(50, 160)); h.frame();
+    pad.emit("pointerup", singlePoint(50, 160)); h.frame();
+    assert.equal(h.events().length, count);
+    assert.deepEqual(h.events().map(e => [e.type, e.phase]), [
+      ["scroll", "began"], ["scroll", "ended"],
+      ["magnify", "began"], ["magnify", "changed"], ["magnify", "ended"],
+    ]);
+  } finally { h.restore(); }
+});
+
+test("holding Left click overrides one-finger scroll for dragging, including a hold started during a scroll", async () => {
+  for (const midScroll of [false, true]) {
+    const h = await harness("pages", false, { oneFingerScroll: "true" });
+    try {
+      const pad = h.get("trackpad"), button = h.get("click-left"), hold = { pointerId: 99, pointerType: "touch" };
+      if (midScroll) {
+        pad.emit("pointerdown", singlePoint(100, 100));
+        pad.emit("pointermove", singlePoint(100, 120)); h.frame();
+      }
+      button.emit("pointerdown", hold);
+      if (!midScroll) pad.emit("pointerdown", singlePoint(100, 120));
+      pad.emit("pointermove", singlePoint(130, 130)); h.frame();
+      pad.emit("pointerup", singlePoint(130, 130)); button.emit("pointerup", hold); h.frame();
+      const expected = [["button", "down"], ["move", undefined], ["button", "up"]];
+      if (midScroll) expected.unshift(["scroll", undefined], ["scroll", undefined]);
+      assert.deepEqual(h.events().map(e => [e.type, e.state]), expected);
+      assert.equal(h.frameCount, 0);
+    } finally { h.restore(); }
+  }
+});
+
+test("one-finger scroll preference is restored, saved and usable without local storage", async () => {
+  let saved;
+  let h = await harness();
+  try {
+    h.get("one-finger-scroll").emit("click");
+    saved = h.preferences.get("recline-one-finger-scroll");
+    assert.equal(saved, "true");
+  } finally { h.restore(); }
+  h = await harness("pages", false, { oneFingerScroll: saved });
+  try {
+    assert.equal(h.get("one-finger-scroll").attributes.get("aria-checked"), "true");
+    assert.match(h.get("trackpad").attributes.get("aria-label"), /One finger to scroll/);
+    h.get("one-finger-scroll").emit("click");
+    assert.equal(h.preferences.get("recline-one-finger-scroll"), "false");
+  } finally { h.restore(); }
+  h = await harness("pages", false, { storageDenied: true });
+  try {
+    h.get("one-finger-scroll").emit("click"); singleFlick(h);
+    assert.equal(h.get("one-finger-scroll").attributes.get("aria-checked"), "true");
+    assert.ok(h.events().every(e => e.type === "scroll"));
+  } finally { h.restore(); }
+});
+
+test("Automatic is the default and horizontal two-finger gestures route through the Mac, including momentum", async () => {
+  const h = await harness(null);
+  try {
+    assert.equal(h.get("horizontal-gesture").value, "auto");
+    const swipe = swipeTouches(h, 2);
+    swipe.move(20, 0); swipe.move(40, 0); swipe.lift(40, 0); h.frame();
+    assert.ok(h.events().every(e => e.type === "pan"));
+    assert.deepEqual(h.events().map(e => e.phase), ["began", "changed", "ended", "momentum_began"]);
+    h.get("trackpad").emit("pointerdown", singlePoint(100, 100)); h.frame();
+    assert.equal(h.events().at(-1).phase, "momentum_ended");
+    assert.equal(h.events().at(-1).type, "pan");
+  } finally { h.restore(); }
+});
+
+test("Automatic keeps vertical scrolling locked despite horizontal drift and bypasses target detection", async () => {
+  const h = await harness("auto");
+  try {
+    const swipe = swipeTouches(h, 2);
+    swipe.move(2, 20); swipe.move(70, 40); swipe.lift(70, 40); h.frame();
+    assert.ok(h.events().some(e => e.phase === "momentum_began"));
+    assert.ok(h.events().every(e => e.type === "scroll" && e.dx === 0));
+  } finally { h.restore(); }
+});
+
+test("Safari Automatic gestures send the final pan before lifting and pinch stays separate", async () => {
+  const h = await harness("auto", true);
+  try {
+    const pad = h.get("trackpad"), a = [touch(1, 100, 100), touch(2, 200, 100)];
+    pad.emit("touchstart", { touches: a, changedTouches: a });
+    const b = a.map(t => touch(t.identifier, t.clientX + 60, t.clientY));
+    pad.emit("touchend", { touches: [], changedTouches: b });
+    assert.deepEqual(h.events().map(e => [e.type, e.phase]), [["pan", "began"], ["pan", "ended"]]);
+    const before = h.events().length, zoom = pinch(h, true);
+    zoom.move(75, 225); zoom.end(75, 225); h.frame();
+    assert.ok(h.events().slice(before).every(e => e.type === "magnify"));
+  } finally { h.restore(); }
+});
+
+test("Automatic mode changes and backgrounding end pan momentum without replay", async () => {
+  for (const background of [true, false]) {
+    const h = await harness("auto");
+    try {
+      const swipe = swipeTouches(h, 2);
+      swipe.move(20, 0); swipe.move(40, 0); swipe.lift(40, 0); h.frame();
+      assert.equal(h.events().at(-1).phase, "momentum_began");
+      if (background) { h.doc.hidden = true; h.doc.emit("visibilitychange"); }
+      else { h.get("horizontal-gesture").value = "scroll"; h.get("horizontal-gesture").emit("change"); }
+      const count = h.events().length; h.frame();
+      assert.equal(h.events().length, count);
+      assert.equal(h.frameCount, 0);
+      if (background) {
+        h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open(); h.frame();
+        assert.equal(h.events().length, 0);
+      } else assert.equal(h.events().at(-1).phase, "momentum_ended");
+    } finally { h.restore(); }
+  }
+});
+
+test("Automatic falls back to scrolling on old servers and one-finger scrolling never routes to navigation", async () => {
+  const h = await harness("auto", false, { oneFingerScroll: "true" });
+  try {
+    singleFlick(h); h.frame();
+    assert.ok(h.events().every(e => e.type === "scroll"));
+    h.socket.emit("message", { data: JSON.stringify({ type: "ready", protocol: 4, epoch: "old", time: Date.now() }) });
+    const before = h.events().length, swipe = swipeTouches(h, 2);
+    swipe.move(70, 0); swipe.lift(70, 0); h.frame();
+    assert.match(h.get("gesture-feedback").textContent, /automatic scroll\/navigation/);
+    assert.ok(h.events().slice(before).every(e => e.type === "scroll"));
+  } finally { h.restore(); }
 });

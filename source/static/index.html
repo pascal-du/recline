@@ -14,27 +14,15 @@
 </head>
 <body>
   <main id="remote" class="remote">
-
-
+    <span id="status" class="visually-hidden" role="status">Not paired</span>
     <div id="trackpad" class="trackpad" role="application" aria-label="Remote trackpad. One finger to move, tap to click, two fingers to scroll or right click. Flick with two fingers for momentum; touch again to stop. Spread or pinch two fingers to zoom the content under the Mac pointer. Three fingers: up for Mission Control, down for App Exposé, left or right for Spaces." tabindex="0">
       <span class="pad-corner top-left"></span><span class="pad-corner bottom-right"></span>
-      <div class="pad-hint"><svg viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true"><rect x="9" y="4" width="22" height="32" rx="7" stroke="currentColor" stroke-width="1.5"/><path d="M15 27h10M20 11v9m-3-3 3 3 3-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Room to think.<br>Space to move.</span></div>
+      <div class="pad-hint"><svg viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true"><rect x="9" y="4" width="22" height="32" rx="7" stroke="currentColor" stroke-width="1.5"/><path d="M15 27h10M20 11v9m-3-3 3 3 3-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
       <span id="gesture-feedback" class="gesture-feedback" role="status" aria-live="polite"></span>
-      <span class="pad-caption">ONE · MOVE &nbsp; / &nbsp; TWO · SCROLL & PINCH</span>
+      <span id="pad-caption" class="pad-caption">ONE · MOVE &nbsp; / &nbsp; TWO · SCROLL & PINCH</span>
     </div>
 
     <div class="control-panel">
-    <header class="header">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="220 160 590 740" width="25" height="27" aria-hidden="true">
-  <title>Recline menu-bar silhouette</title>
-  <path fill="none" stroke="currentColor" stroke-width="42" stroke-linecap="round" stroke-linejoin="round" d="M277 426 C261 426 260 443 266 469 L304 652 C315 700 349 725 408 725 H611 M436 731 V833 M352 852 H523" />
-  <path fill="currentColor" d="M386 366 C351 348 320 372 321 410 C322 451 344 502 367 550 C399 617 449 649 513 651 H595 C610 651 619 664 620 684 L625 789 H672 L670 670 C670 630 648 608 612 599 L528 575 L474 447 C455 399 421 375 386 366 Z" />
-  <path fill="currentColor" d="M491 548 L602 572 C658 567 698 588 705 633 L721 790 H679 L660 664 C658 648 646 641 628 641 H533 Z M626 779 H669 L674 810 L701 830 C714 840 709 854 693 854 H627 C610 854 605 844 611 830 Z M680 779 H721 L729 811 L766 832 C781 841 775 854 759 854 H691 C674 854 669 843 675 829 Z" />
-  <path fill="currentColor" d="M372 343 L381 311 C348 301 325 272 327 240 C329 202 358 179 397 179 C421 179 444 190 452 211 C459 226 458 245 454 257 L468 279 C473 284 470 289 461 291 L464 309 C466 324 457 334 442 335 H427 L422 355 Z" />
-</svg></span><div><h1>recline</h1><p>Your Mac, within reach.</p></div></div>
-      <div id="connection" class="connection" role="status"><span class="dot"></span><span id="status">Not paired</span></div>
-    </header>
-
     <div class="click-row">
       <button type="button" data-click="left" class="control" aria-pressed="false" title="Hold while moving on the trackpad to select or drag" disabled><span>Left click</span><span class="subtle" aria-hidden="true">↖</span></button>
       <button type="button" data-click="right" class="control" disabled><span>Right click</span><span class="subtle" aria-hidden="true">↗</span></button>
@@ -77,7 +65,8 @@
     </div>
 
     <footer class="footer">
-      <details id="settings"><summary>Settings <span aria-hidden="true">⌁</span></summary><div class="settings-content"><label for="sensitivity">Cursor sensitivity <output id="sensitivity-value" for="sensitivity">1.5×</output></label><input id="sensitivity" type="range" min="0.5" max="3.5" step="0.1" value="1.5"><label for="horizontal-gesture">Two-finger horizontal swipe</label><select id="horizontal-gesture"><option value="pages">Pages · Back / Forward</option><option value="scroll">Scroll · Horizontal movement</option></select><button id="forget" type="button">Disconnect & forget pairing</button><p>Trusted Wi-Fi only. HTTP traffic is unencrypted.</p></div></details>
+      <details id="settings"><summary>Settings <span aria-hidden="true">⌁</span></summary><div class="settings-content"><label for="sensitivity">Cursor sensitivity <output id="sensitivity-value" for="sensitivity">1.5×</output></label><input id="sensitivity" type="range" min="0.5" max="3.5" step="0.1" value="1.5"><label for="horizontal-gesture">Two-finger horizontal swipe</label><select id="horizontal-gesture"><option value="auto">Automatic · Scroll or Back / Forward</option><option value="pages">Pages · Back / Forward</option><option value="scroll">Scroll · Horizontal movement</option></select><button id="forget" type="button">Disconnect & forget pairing</button><p>Trusted Wi-Fi only. HTTP traffic is unencrypted.</p></div></details>
+      <button id="one-finger-scroll" type="button" class="scroll-toggle" role="switch" aria-checked="false" aria-controls="trackpad"><span>1-finger scroll</span><span class="switch-track" aria-hidden="true"></span></button>
       <span id="notice" class="notice" role="status">Local connection. No cloud.</span>
     </footer>
     </div>

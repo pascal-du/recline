@@ -78,6 +78,67 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual((self.q.posted[-1]["x"], self.q.posted[-1]["y"]), (3, -8))
         self.assertFalse(self.native.held_buttons)
 
+    def test_auto_pan_scrolls_and_locks_target_through_momentum(self):
+        with patch.object(self.native, "_horizontal_scrollable", return_value=True) as probe:
+            self.native.pan(10, 1, "began")
+            probe.return_value = False  # A scroll edge or different hovered view.
+            for phase in ["changed", "ended", "momentum_began", "momentum_changed", "momentum_ended"]:
+                self.native.pan(5 if "changed" in phase else 0, 0, phase)
+            self.assertEqual(probe.call_count, 1)
+        self.assertTrue(all(event["kind"] == "scroll" for event in self.q.posted))
+        self.assertEqual(len(self.q.posted), 6)
+        self.assertIsNone(self.native.pan_state)
+        self.assertFalse(self.native.scrolling)
+
+    def test_auto_pan_navigates_once_in_either_direction_without_scrolling(self):
+        for sign, code in [(1, 33), (-1, 30)]:
+            self.q.posted.clear()
+            with patch.object(self.native, "_horizontal_scrollable", return_value=False):
+                self.native.pan(sign * 20, 0, "began")
+                self.assertEqual(self.q.posted, [])
+                self.native.pan(sign * 30, 0, "changed")
+                self.native.pan(sign * 80, 0, "changed")
+                self.native.pan(0, 0, "ended")
+                for phase in ["momentum_began", "momentum_changed", "momentum_ended"]:
+                    self.native.pan(sign * 80, 0, phase)
+            self.assertEqual([e["code"] for e in self.q.posted if e.get("down")], [55, code])
+            self.assertFalse(self.native.held_keys)
+            self.assertFalse(any(e["kind"] == "scroll" for e in self.q.posted))
+
+    def test_auto_pan_short_slow_or_cancelled_swipes_do_not_navigate(self):
+        with patch.object(self.native, "_horizontal_scrollable", return_value=False):
+            self.native.pan(20, 0, "began")
+            self.native.pan(0, 0, "ended")
+            self.native.pan(100, 0, "changed")  # After lift, no navigation.
+            self.native.pan(100, 0, "momentum_began")
+            with patch("controller.time.monotonic", return_value=10):
+                self.native.pan(10, 0, "began")
+            with patch("controller.time.monotonic", return_value=12):
+                self.native.pan(80, 0, "changed")
+            self.native.release_all()
+            self.native.pan(100, 0, "changed")
+            self.native.pan(100, 0, "momentum_began")
+        self.assertEqual(self.q.posted, [])
+
+    def test_auto_pan_unknown_target_scrolls_and_disconnect_releases_it(self):
+        with patch.object(self.native, "_horizontal_scrollable", return_value=None):
+            self.native.pan(.25, 12.5, "began")
+            self.assertEqual(self.q.posted[-1]["kCGScrollWheelEventFixedPtDeltaAxis2"], .25)
+            self.native.release_all()
+            self.assertEqual(self.q.posted[-1]["kCGScrollWheelEventScrollPhase"], "kCGScrollPhaseEnded")
+            self.assertIsNone(self.native.pan_state)
+            self.assertFalse(self.native.scrolling)
+
+    def test_new_auto_pan_rechecks_target_and_finishes_previous_glide(self):
+        with patch.object(self.native, "_horizontal_scrollable", side_effect=[True, False]) as probe:
+            self.native.pan(12, 0, "began")
+            self.native.pan(0, 0, "ended")
+            self.native.pan(8, 0, "momentum_began")
+            self.native.pan(60, 0, "began")
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(self.q.posted[3]["kCGScrollWheelEventMomentumPhase"], "kCGMomentumScrollPhaseEnd")
+            self.assertEqual([e["code"] for e in self.q.posted if e.get("down")], [55, 33])
+
     def test_unicode_utf16_chunks_and_return(self):
         value = "A😀👩🏽‍💻é" * 5
         self.native.insert_text(value + "\n\t")

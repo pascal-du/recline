@@ -364,7 +364,7 @@ def smoke_test():
             raise RuntimeError(state.message or "Bundled server did not start")
         context = ssl.create_default_context(cadata=ssl.DER_cert_to_PEM_cert(state.certificate_der))
         with urllib.request.urlopen(state.url, timeout=2, context=context) as response:
-            if response.status != 200 or b"recline" not in response.read():
+            if response.status != 200 or b'id="trackpad"' not in response.read():
                 raise RuntimeError("Bundled frontend missing")
         with urllib.request.urlopen(state.url + "/app.js", timeout=2, context=context) as response:
             if b"pair" not in response.read():
@@ -378,15 +378,22 @@ def smoke_test():
                 async with client.ws_connect(state.url + "/ws", origin=state.url) as ws:
                     await ws.send_json({"type": "auth", "token": token})
                     ready = await ws.receive_json(timeout=2)
-                    if ready.get("protocol") != 4:
-                        raise RuntimeError("Bundled pinch protocol is missing")
+                    if ready.get("protocol") != 5:
+                        raise RuntimeError("Bundled automatic pan protocol is missing")
                     for sequence, (delta, phase) in enumerate([(0, "began"), (.1, "changed"), (0, "ended")], 1):
                         await ws.send_json({"type": "magnify", "delta": delta, "phase": phase,
                                             "epoch": ready["epoch"], "seq": sequence, "at": time.time() * 1000})
                         if (await ws.receive_json(timeout=2)).get("seq") != sequence:
                             raise RuntimeError("Bundled pinch acknowledgement failed")
+                    for sequence, phase in enumerate(["began", "changed", "ended", "momentum_began", "momentum_ended"], 4):
+                        await ws.send_json({"type": "pan", "dx": 10, "dy": 0, "phase": phase,
+                                            "epoch": ready["epoch"], "seq": sequence, "at": time.time() * 1000})
+                        if (await ws.receive_json(timeout=2)).get("seq") != sequence:
+                            raise RuntimeError("Bundled automatic pan acknowledgement failed")
             if [(call[1], call[2]) for call in mock.calls if call[0] == "magnify"] != [(0, "began"), (.1, "changed"), (0, "ended")]:
                 raise RuntimeError("Bundled pinch did not reach the mock controller")
+            if [call[3] for call in mock.calls if call[0] == "pan"] != ["began", "changed", "ended", "momentum_began", "momentum_ended"]:
+                raise RuntimeError("Bundled automatic pan did not reach the mock controller")
         asyncio.run(mock_pinch())
         if not service.stop():
             raise RuntimeError("Server did not stop")
@@ -394,7 +401,7 @@ def smoke_test():
             sock.settimeout(0.2)
             if sock.connect_ex(("127.0.0.1", port)) == 0:
                 raise RuntimeError("Server socket still open after stop")
-        print("SELFTEST_OK: icon, verified HTTPS/WSS, mock pinch dispatch, frontend and shutdown", flush=True)
+        print("SELFTEST_OK: icon, verified HTTPS/WSS, mock pinch/pan dispatch, frontend and shutdown", flush=True)
     finally:
         service.stop()
         temporary.cleanup()

@@ -58,7 +58,7 @@ class AppRuntimeTests(unittest.TestCase):
         self.assertEqual(state.phase, "running")
         self.assertRegex(state.pairing_url, r"https://127\.0\.0\.1:[0-9]+/#pair=[0-9]{6}$")
         with self.urlopen(state.url, timeout=2) as response:
-            self.assertIn(b"recline", response.read())
+            self.assertIn(b'id="trackpad"', response.read())
         self.assertTrue(self.service.stop())
         with socket.socket() as sock:
             self.assertNotEqual(sock.connect_ex(("127.0.0.1", self.port)), 0)
