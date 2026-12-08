@@ -16,7 +16,7 @@ from ApplicationServices import AXIsProcessTrusted
 
 from app_runtime import LocalServer
 from controller import MockInputController
-from server import private_ipv4
+from server import CONNECTION_TIMEOUT_MINUTES, private_ipv4
 from tls_identity import CertificateStore, certificate_profile
 
 BUNDLE_ID = "local.recline.remote"
@@ -70,7 +70,9 @@ class AppDelegate(F.NSObject):
         defaults = F.NSUserDefaults.standardUserDefaults()
         host = args.host or defaults.stringForKey_("BindHost") or None
         port = args.port or defaults.integerForKey_("BindPort") or 8765
-        self.service = LocalServer(host, port, **({"controller_factory": MockInputController} if args.dry_run else {}))
+        timeout = defaults.integerForKey_("ConnectionTimeoutMinutes")
+        self.service = LocalServer(host, port, connection_timeout_minutes=timeout,
+                                   **({"controller_factory": MockInputController} if args.dry_run else {}))
 
     def applicationDidFinishLaunching_(self, notification):
         self.status_item = A.NSStatusBar.systemStatusBar().statusItemWithLength_(A.NSVariableStatusItemLength)
@@ -90,6 +92,18 @@ class AppDelegate(F.NSObject):
         self.toggle_item = self.add_item("Stop server", "toggleServer:")
         self.add_item("Restart server", "restartServer:")
         self.add_item("Network settings…", "networkSettings:")
+        timeout_menu = A.NSMenu.alloc().initWithTitle_("Connection timeout")
+        for minutes in CONNECTION_TIMEOUT_MINUTES:
+            value, unit = (minutes // 60, "hour") if minutes >= 60 else (minutes, "minute")
+            title = f"{value} {unit}{'s' if value != 1 else ''}"
+            item = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, "setConnectionTimeout:", "")
+            item.setTarget_(self)
+            item.setTag_(minutes)
+            timeout_menu.addItem_(item)
+        self.timeout_menu = timeout_menu
+        timeout_item = self.add_item("Connection timeout", None)
+        timeout_item.setSubmenu_(timeout_menu)
+        timeout_item.setEnabled_(True)
         self.menu.addItem_(A.NSMenuItem.separatorItem())
         self.add_item("Quit Recline", "quit:", "q")
         self.menu.setDelegate_(self)
@@ -146,6 +160,10 @@ class AppDelegate(F.NSObject):
         self.copy_item.setEnabled_(state.phase == "running")
         self.https_item.setEnabled_(bool(state.certificate_der))
         self.toggle_item.setTitle_("Stop server" if state.phase in {"running", "starting"} else "Start server")
+        timeout = self.service.connection_timeout()
+        for item in self.timeout_menu.itemArray():
+            item.setState_(A.NSControlStateValueOn if item.tag() == timeout
+                           else A.NSControlStateValueOff)
         self.permission_item.setHidden_(state.error_kind != "permission")
         if self.qr_window:
             self.update_qr(state)
@@ -283,6 +301,12 @@ class AppDelegate(F.NSObject):
             self.service.start()
         self.refresh()
 
+    def setConnectionTimeout_(self, sender):
+        self.service.set_connection_timeout(sender.tag())
+        F.NSUserDefaults.standardUserDefaults().setInteger_forKey_(self.service.connection_timeout(),
+                                                                   "ConnectionTimeoutMinutes")
+        self.refresh()
+
     def networkSettings_(self, sender):
         alert = A.NSAlert.alloc().init()
         alert.setMessageText_("Local network")
@@ -378,7 +402,7 @@ def smoke_test():
                 async with client.ws_connect(state.url + "/ws", origin=state.url) as ws:
                     await ws.send_json({"type": "auth", "token": token})
                     ready = await ws.receive_json(timeout=2)
-                    if ready.get("protocol") != 5:
+                    if ready.get("protocol", 0) < 5:
                         raise RuntimeError("Bundled automatic pan protocol is missing")
                     for sequence, (delta, phase) in enumerate([(0, "began"), (.1, "changed"), (0, "ended")], 1):
                         await ws.send_json({"type": "magnify", "delta": delta, "phase": phase,

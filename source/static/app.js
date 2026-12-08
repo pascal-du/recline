@@ -16,8 +16,9 @@ const field = $("typing"), pad = $("trackpad"), buffer = new TextBuffer();
 const controls = document.querySelectorAll("[data-key], [data-shortcut], [data-click], [data-gesture], #keyboard, #search, #reset-buffer");
 let token = null;
 try { token = sessionStorage.getItem("recline-token"); } catch { /* Memory-only also works. */ }
-let socket = null, ready = false, epoch = "", sequence = 0, offset = 0;
+let socket = null, authenticated = false, ready = false, epoch = "", sequence = 0, offset = 0;
 let reconnectTimer = null, retries = 0, lastHeard = 0, manual = false;
+let pageSuspended = false, resumeId = 0, awaitingResume = null, resumeRequestedAt = 0;
 const pending = new Map(), gesturePending = new Map();
 const useTouchEvents = "ontouchstart" in window;
 let serverProtocol = 0;
@@ -29,6 +30,7 @@ const points = new Map();
 let momentum = null, leftHold = null, tapSeries = null;
 const leftButton = document.querySelector("[data-click=left]");
 let gesture = null, frame = null, motion = { dx: 0, dy: 0 };
+const MAX_SCROLL_DELTA = 200; // Per-axis limit accepted by the Mac server.
 
 function status(label) {
   $("status").textContent = label;
@@ -70,10 +72,23 @@ function enable(value) {
     $("keyboard").setAttribute("aria-expanded", "false");
   }
 }
-function disconnectForSafety(message) {
+function suspendInput(message) {
+  awaitingResume = null;
   enable(false);
   notice(message);
-  socket?.close(4000, "Reset connection");
+}
+function sendControl(message) {
+  if (socket?.readyState !== WebSocket.OPEN) return false;
+  try { socket.send(JSON.stringify(message)); } catch { return false; }
+  return true;
+}
+function resumeInput() {
+  if (!authenticated || socket.bufferedAmount > 1024) return;
+  const id = ++resumeId;
+  if (sendControl({ type: "resume", id })) {
+    awaitingResume = id;
+    resumeRequestedAt = performance.now();
+  }
 }
 function send(event) {
   if (event.type !== "magnify" && gesture?.pinchStarted) {
@@ -85,14 +100,14 @@ function send(event) {
   if (!["scroll", "pan"].includes(event.type)) stopMomentum();
   if (!ready || socket?.readyState !== WebSocket.OPEN || document.hidden) return false;
   if (socket.bufferedAmount > 16384 || pending.size >= 120) {
-    disconnectForSafety("Connection slowed. Unsent input discarded.");
+    suspendInput("Connection slowed. Unsent input discarded.");
     return false;
   }
   const seq = sequence + 1;
   try {
     socket.send(JSON.stringify({ ...event, epoch, seq, at: Date.now() + offset }));
   } catch {
-    disconnectForSafety("Connection lost. Type again after reconnecting.");
+    suspendInput("Connection stalled. Type again after it resumes.");
     return false;
   }
   sequence = seq;
@@ -102,38 +117,45 @@ function send(event) {
   return true;
 }
 function scheduleReconnect() {
-  if (!token || manual || document.hidden || reconnectTimer) return;
+  if (!token || manual || pageSuspended || document.hidden || reconnectTimer) return;
   const delay = Math.min(10000, 500 * 2 ** Math.min(retries++, 5)) + Math.random() * 200;
   reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, delay);
 }
 function connect() {
-  if (!token || manual || document.hidden) return;
+  if (!token || manual || pageSuspended || document.hidden) return;
   if (socket && socket.readyState < WebSocket.CLOSING) return;
   status("Connecting…");
   const current = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws`);
   socket = current;
-  const authTimer = setTimeout(() => {
-    if (!ready && socket === current) current.close(4000, "Connection timeout");
-  }, 7000);
   current.addEventListener("open", () => {
-    if (socket === current) current.send(JSON.stringify({ type: "auth", token }));
+    if (socket === current && token && !manual) sendControl({ type: "auth", token });
   });
   current.addEventListener("message", event => {
     if (socket !== current) return;
     let message;
-    try { message = JSON.parse(event.data); } catch { current.close(); return; }
+    try { message = JSON.parse(event.data); } catch { suspendInput("Connection stalled. Input discarded."); return; }
     lastHeard = performance.now();
     if (message.type === "ready") {
-      clearTimeout(authTimer);
+      authenticated = true;
       serverProtocol = message.protocol || 0;
       gestureFeedback(serverProtocol >= 3 ? "" : "Restart the Mac server, then reload, for hold and multi-tap controls.");
       epoch = message.epoch; sequence = 0; offset = message.time - Date.now();
       pending.clear(); gesturePending.clear(); clearGestures(); resetText();
       composing = false;
       retries = 0;
+      if (manual) { sendControl({ type: "unpair" }); return; }
+      if (pageSuspended || document.hidden) return;
       enable(true); status("Connected");
       $("pairing").hidden = true;
       $("code").value = "";
+      notice("Connected. New typing buffer.");
+    } else if (message.type === "resumed" && awaitingResume !== null && message.id === awaitingResume) {
+      awaitingResume = null;
+      if (manual || pageSuspended || document.hidden) return;
+      offset = message.time - Date.now();
+      composing = false;
+      enable(true); status("Connected");
+      $("pairing").hidden = true;
       notice("Connected. New typing buffer.");
     } else if (message.type === "ack") {
       pending.delete(message.seq);
@@ -144,10 +166,10 @@ function connect() {
     }
   });
   current.addEventListener("close", event => {
-    clearTimeout(authTimer);
     if (socket !== current) return;
     const awaitingGesture = gesturePending.size > 0;
-    socket = null; enable(false);
+    socket = null; authenticated = false; awaitingResume = null; enable(false);
+    if (manual) return;
     if (awaitingGesture) gestureFeedback(event.code === 1011 ? "Mac input failed. Check Accessibility permission." : event.code === 1008 ? "Mac rejected the command. Restart the server and reload." : "Connection lost before the Mac acknowledged the command.");
     if (event.code === 4001) {
       saveToken(null); $("pairing").hidden = false;
@@ -159,7 +181,6 @@ function connect() {
       scheduleReconnect();
     }
   });
-  current.addEventListener("error", () => current.close());
 }
 
 async function pairWithCode(code) {
@@ -172,9 +193,10 @@ async function pairWithCode(code) {
       signal: AbortSignal.timeout(6000), credentials: "omit", cache: "no-store",
     });
     if (!response.ok) throw new Error(response.status === 429 ? "Too many attempts. Wait 60 seconds." :
-      response.status === 409 ? "Another controller is connected. Disconnect it first." :
+      response.status === 409 ? "A phone is still connected. Forget pairing on that phone or wait for the Mac’s connection timeout." :
       response.status === 401 ? "Code expired or incorrect. Scan the current QR code or check the code on your Mac." : "Pairing failed. Check the server address.");
     const result = await response.json();
+    socket = null; authenticated = false;
     saveToken(result.token); manual = false;
     $("code").blur(); connect();
   } catch (error) {
@@ -189,30 +211,41 @@ $("pair-form").addEventListener("submit", event => {
 $("forget").addEventListener("click", () => {
   manual = true;
   clearTimeout(reconnectTimer); reconnectTimer = null;
-  saveToken(null); enable(false); socket?.close(1000, "Unpaired");
+  if (authenticated) sendControl({ type: "unpair" });
+  saveToken(null); suspendInput("");
   $("settings").open = false; $("pairing").hidden = false;
   $("pair-error").textContent = ""; status("Not paired");
 });
 setInterval(() => {
-  if (!ready || !socket) return;
+  if (!authenticated || manual || pageSuspended || document.hidden) return;
   const now = performance.now(), oldest = pending.values().next().value;
+  if (!ready) {
+    if (awaitingResume === null || now - resumeRequestedAt > 2000) resumeInput();
+    return;
+  }
   if (now - lastHeard > 15000 || (oldest !== undefined && now - oldest > 2000)) {
-    disconnectForSafety("Connection stalled. Input discarded.");
+    suspendInput("Connection stalled. Input discarded.");
   } else if (socket.bufferedAmount < 1024) {
-    socket.send(JSON.stringify({ type: "ping" }));
+    sendControl({ type: "ping" });
   }
 }, 1000);
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) {
-    clearTimeout(reconnectTimer); reconnectTimer = null;
-    enable(false); socket?.close(1000, "Page backgrounded");
-  } else {
-    // The old socket might still be closing; its close handler also reconnects.
-    connect();
-  }
-});
-window.addEventListener("pagehide", () => { enable(false); socket?.close(1000, "Page hidden"); });
-window.addEventListener("pageshow", () => { if (!document.hidden) connect(); });
+function pausePage() {
+  if (pageSuspended) return;
+  pageSuspended = true;
+  clearTimeout(reconnectTimer); reconnectTimer = null;
+  suspendInput("");
+  if (authenticated && !manual) sendControl({ type: "pause" });
+}
+function returnToPage() {
+  if (document.hidden) return;
+  pageSuspended = false;
+  if (manual) return;
+  if (!authenticated) connect();
+  else if (!ready && awaitingResume === null) resumeInput();
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) pausePage(); else returnToPage(); });
+window.addEventListener("pagehide", pausePage);
+window.addEventListener("pageshow", returnToPage);
 
 function flushMotion() {
   if (frame !== null) cancelAnimationFrame(frame);
@@ -290,10 +323,15 @@ function startMomentum(samples, type = "scroll") {
     if (!ready || document.hidden || dt > 64 || time - glide.start > 2000) { stopMomentum(); return; }
     if (dt <= 0) { glide.frame = requestAnimationFrame(tick); return; }
     const step = decayStep(glide.vx, glide.vy, dt);
-    const phase = glide.started ? "momentum_changed" : "momentum_began";
-    // Mark before send: congestion/disconnect cleanup can re-enter stopMomentum.
-    glide.started = true;
-    if (!send({ type: glide.type, dx: step.dx, dy: step.dy, phase })) { stopMomentum(); return; }
+    // A long frame during a fast flick can exceed the server's limit. Split
+    // its travel into bounded events while preserving the total displacement.
+    const eventCount = Math.ceil(Math.max(Math.abs(step.dx), Math.abs(step.dy)) / MAX_SCROLL_DELTA);
+    for (let i = 0; i < eventCount; i++) {
+      const phase = glide.started ? "momentum_changed" : "momentum_began";
+      // Mark before send: congestion/disconnect cleanup can re-enter stopMomentum.
+      glide.started = true;
+      if (!send({ type: glide.type, dx: step.dx / eventCount, dy: step.dy / eventCount, phase })) { stopMomentum(); return; }
+    }
     glide.vx = step.vx; glide.vy = step.vy; glide.last = time;
     if (Math.hypot(step.vx, step.vy) < 0.02) { stopMomentum(); return; }
     glide.frame = requestAnimationFrame(tick);
@@ -380,8 +418,8 @@ function flushTwoFinger() {
   }
   if (!g.scrollStarted && Math.hypot(current.x - g.twoStart.x, current.y - g.twoStart.y) < 4) return;
   const vertical = g.axis === "y" && ["pages", "auto"].includes(g.horizontal);
-  const dx = vertical ? 0 : Math.max(-200, Math.min(200, current.x - g.twoLast.x));
-  const dy = Math.max(-200, Math.min(200, current.y - g.twoLast.y));
+  const dx = vertical ? 0 : Math.max(-MAX_SCROLL_DELTA, Math.min(MAX_SCROLL_DELTA, current.x - g.twoLast.x));
+  const dy = Math.max(-MAX_SCROLL_DELTA, Math.min(MAX_SCROLL_DELTA, current.y - g.twoLast.y));
   if (!dx && !dy) return;
   const last = g.samples.at(-1);
   const previous = g.samples.at(-2);
@@ -402,8 +440,8 @@ function flushOneFinger() {
   if (!g?.singleScroll || g.usedButton || g.ending || g.cancelled || g.fingers !== 1 || points.size !== 1) return;
   const current = center();
   if (!g.scrollStarted && Math.hypot(current.x - g.singleStart.x, current.y - g.singleStart.y) <= 6) return;
-  const dx = Math.max(-200, Math.min(200, current.x - g.singleLast.x));
-  const dy = Math.max(-200, Math.min(200, current.y - g.singleLast.y));
+  const dx = Math.max(-MAX_SCROLL_DELTA, Math.min(MAX_SCROLL_DELTA, current.x - g.singleLast.x));
+  const dy = Math.max(-MAX_SCROLL_DELTA, Math.min(MAX_SCROLL_DELTA, current.y - g.singleLast.y));
   if (!dx && !dy) return;
   const last = g.samples.at(-1), previous = g.samples.at(-2);
   if (previous && (last.x - previous.x) * dx + (last.y - previous.y) * dy < 0) g.samples = [last];

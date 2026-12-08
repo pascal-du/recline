@@ -13,7 +13,9 @@ Use **Recline.app** from the companion `Recline-macOS-arm64.zip`. This build is 
 5. With the iPhone on the same Wi-Fi, point its Camera at the QR code and tap the link. Safari opens the Mac's HTTPS address and pairs automatically. There is no code to type.
 6. Close the QR window when finished pairing. Recline stays in the menu bar and continues serving the phone. Choose **Quit Recline** from its menu (or **⌘Q** in its window) to stop the server and disconnect the phone.
 
-The menu includes **Show pairing QR code**, the current address/code, **Stop/Start server**, **Restart server**, and **Network settings**. Codes expire after two minutes and rotate after use; the window updates itself. Scan the current QR if an old scan has expired. A connected phone must disconnect before another can pair. Existing Safari tabs can reconnect with their tab's token while Recline remains running; quitting/restarting revokes those tokens.
+The menu includes **Show pairing QR code**, the current address and code, **Stop/Start server**, **Restart server**, and **Network settings**. Codes expire after two minutes and rotate after use. Scan the current QR if an old scan has expired. A connected phone must disconnect before another can pair. Existing Safari tabs can reconnect with their tab's token while Recline remains running. Quitting or restarting revokes those tokens.
+
+Choose **Recline menu → Connection timeout** to set how long the Mac holds a connection after the phone stops sending messages. Options are 1, 3, 5, 10, 15, or 30 minutes, and 1, 2, or 4 hours. The default is 1 minute. The choice is saved and takes effect on the current connection.
 
 The QR contains `https://MAC_IP:PORT/#pair=123456`. The six-digit code is in the URL fragment, which is not sent in HTTP requests or referrers. The page removes it from the current history entry before submitting it to the local pairing endpoint. Long-lived session tokens never appear in QR codes or URLs. QR generation uses macOS Core Image locally, without an external QR service.
 
@@ -118,7 +120,7 @@ The textarea keeps a temporary suffix of up to 96 graphemes / 256 UTF-16 units. 
 
 If you change the Mac's focus/caret using its physical mouse or keyboard, tap **↺** before continuing. The app cannot observe external focus changes. It also cannot reconcile edits independently made by a target app, so disable that app's own autocorrection if it conflicts with iPhone predictions. Backspace grapheme behavior and Unicode event handling vary by target application; some games, terminals, secure fields, and apps that ignore Quartz Unicode events may behave differently. iOS autocorrection, prediction, and dictation remain browser/OS dependent; they need physical-device verification.
 
-On disconnect, the phone clears its buffer, pending acknowledgements, and gesture deltas. It **never queues or automatically replays typing**, even if an acknowledgement was lost. Input that fails during a connection loss must be typed again after reconnection. Safari suspends background pages; returning reconnects with a fresh context. A pairing token lasts up to 12 hours and is stored only in that tab's `sessionStorage` (or memory if storage is unavailable). Sensitivity and scroll preferences are saved in `localStorage`.
+When Safari goes into the background, Recline pauses input and leaves the connection open. Returning to the tab resumes the same connection if it is still open, or reconnects with the pairing token. Either path starts with a fresh typing buffer and clears pending gestures. Input that failed during a connection loss must be typed again. A pairing token lasts up to 12 hours and is stored in the tab's `sessionStorage` (or memory if storage is unavailable). Sensitivity and scroll preferences are saved in `localStorage`.
 
 ## Network and security
 
@@ -131,7 +133,7 @@ On disconnect, the phone clears its buffer, pending acknowledgements, and gestur
 - Payloads are limited to 4 KiB. Schemas, allowed keys/shortcuts/buttons, Unicode/control characters, finite numbers and numeric ranges are checked before dispatch. Arbitrary commands and client-specified OS keycodes are not supported.
 - A connection gets a new random epoch and strictly increasing sequence numbers. Duplicate/out-of-order, over-two-second-old, and implausibly future events close the connection before dispatch. No event from an old connection is accepted on a new one.
 - Input uses a 150-message/second limit (burst 200) plus a work budget of 300 operations/second (burst 500). Deletion is capped at 128 graphemes per edit, insertion at 512 UTF-16 units. The phone stops on congestion or unacknowledged input instead of building a delayed queue.
-- WebSocket ping/pong, application heartbeat, a 20-second receive deadline, and a client watchdog detect dead connections. Disconnect/shutdown releases only modifier/mouse state owned by this process. Each normal key or click also uses a `finally` release.
+- The foreground phone sends heartbeats. The Mac releases held input when the page pauses or after five seconds of silence, then closes the connection at the configured timeout. Disconnect and shutdown also release input owned by Recline.
 - No typed text or session tokens are logged, persisted to disk, put in URLs, or sent to external services. aiohttp access logs are disabled. Pairing codes are intentionally displayed in the Mac app/QR window, or in the terminal when running from source. There are no third-party frontend assets or service workers.
 
 For an externally provisioned certificate instead of the generated local identity:
@@ -234,7 +236,7 @@ API references used during implementation: [aiohttp server WebSocket API](https:
 
 ## Momentum scrolling update
 
-Two-finger scrolling now continues after a flick, using the release velocity from the last 100 ms and exponential deceleration (260 ms time constant, up to two seconds). A slow movement or an 80 ms pause before lifting does not launch a glide. Vertical momentum is always available; horizontal momentum is available in Scroll mode. Lift both fingers to begin the glide; any new trackpad touch stops it immediately. Typing, shortcuts, backgrounding, disconnecting, congestion and a stalled animation frame also stop it. Momentum is never replayed after reconnecting.
+Scrolling continues after a flick. Recline estimates release speed from the last 40 ms of movement when enough samples are available. Faster swipes get a progressively stronger glide, capped at 12 CSS pixels/ms, with exponential deceleration (260 ms time constant, up to two seconds). Release speed fades during a pause and reaches zero after 80 ms. Lift all fingers to begin the glide. A new trackpad touch, typing, shortcuts, backgrounding, disconnecting, congestion or a stalled animation frame stops it immediately.
 
 The client computes each animation frame's displacement analytically, so the decay is consistent at 60/120 Hz. The Mac receives continuous pixel scrolls with normal began/changed/ended phases, followed by separate momentum begin/continue/end events. This follows [Apple's scroll and momentum event model](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/EventOverview/HandlingTouchEvents/HandlingTouchEvents.html). The decay is an approximation of a trackpad feel, not a copy of Apple's private acceleration curves. Pinch-to-zoom was removed in that release; version 1.2 restores it using native magnification events.
 
@@ -264,7 +266,7 @@ When the native keyboard reduces the available height, the typing field moves to
 
 ## 25 November repair: faster momentum and iPhone swipe handling
 
-Release momentum now starts 20% faster (1.2× gain, speed capped at 3.6 CSS pixels/ms), with the same 260 ms exponential decay. Direct finger-to-scroll movement is unchanged.
+That release raised momentum gain to 1.2× with a 3.6 CSS pixels/ms cap and a 260 ms exponential decay. The current tuning adds a speed-dependent boost above that baseline.
 
 Touch-capable browsers use non-passive `touchstart`/`touchmove`/`touchend` listeners on the trackpad and update the full touch batch before classifying gestures. Matching touch PointerEvents are ignored to avoid duplicate input; mouse/pen retain PointerEvents. Three-finger movement is less strict, and starting a third touch dismisses the phone keyboard and resets unfinished composition. These changes address weaknesses in the earlier pointer-only implementation; they are not proof that physical iPhone swipes now work.
 

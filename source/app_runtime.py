@@ -9,7 +9,8 @@ import time
 from aiohttp import web
 
 from controller import MacInputController
-from server import STATE, PAIR_TTL, create_app, local_ip, private_ipv4
+from server import (CONNECTION_TIMEOUT_MINUTES, DEFAULT_CONNECTION_TIMEOUT_MINUTES,
+                    PAIR_TTL, STATE, create_app, local_ip, private_ipv4)
 from tls_identity import CertificateStore, CertificateError
 
 
@@ -36,11 +37,13 @@ class ServerSnapshot:
 
 class LocalServer:
     def __init__(self, host=None, port=8765, controller_factory=MacInputController,
-                 ip_resolver=local_ip, certificate_store=None):
+                 ip_resolver=local_ip, certificate_store=None,
+                 connection_timeout_minutes=DEFAULT_CONNECTION_TIMEOUT_MINUTES):
         self.host, self.port = host, port
         self.controller_factory, self.ip_resolver = controller_factory, ip_resolver
         self.certificate_store = certificate_store or CertificateStore()
         self._lock = threading.RLock()
+        self.set_connection_timeout(connection_timeout_minutes)
         self._snapshot = ServerSnapshot()
         self._thread = None
         self._loop = None
@@ -50,6 +53,15 @@ class LocalServer:
     def snapshot(self):
         with self._lock:
             return self._snapshot
+
+    def connection_timeout(self):
+        with self._lock:
+            return self._connection_timeout
+
+    def set_connection_timeout(self, minutes):
+        with self._lock:
+            self._connection_timeout = (minutes if minutes in CONNECTION_TIMEOUT_MINUTES
+                                        else DEFAULT_CONNECTION_TIMEOUT_MINUTES)
 
     def _publish(self, **changes):
         with self._lock:
@@ -132,7 +144,7 @@ class LocalServer:
         def announce(code):
             self._publish(code=code, expires=time.monotonic() + PAIR_TTL)
 
-        app = create_app(controller, authority, announce)
+        app = create_app(controller, authority, announce, connection_timeout_minutes=self.connection_timeout)
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=1)
         try:
             await runner.setup()

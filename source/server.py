@@ -25,6 +25,9 @@ STATE = web.AppKey("state", object)
 MAX_MESSAGE = 4096
 PAIR_TTL = 120
 SESSION_TTL = 12 * 60 * 60
+CONNECTION_TIMEOUT_MINUTES = (1, 3, 5, 10, 15, 30, 60, 120, 240)
+DEFAULT_CONNECTION_TIMEOUT_MINUTES = CONNECTION_TIMEOUT_MINUTES[0]
+INPUT_RELEASE_SECONDS = 5
 
 
 class InvalidInput(ValueError):
@@ -72,9 +75,10 @@ class FailedAuth:
 
 
 class State:
-    def __init__(self, controller, authority, announce, clock=time.monotonic):
+    def __init__(self, controller, authority, announce, clock, connection_timeout_minutes):
         self.controller, self.authority = controller, authority
         self.announce, self.clock = announce, clock
+        self.connection_timeout_minutes = connection_timeout_minutes
         self.failures = FailedAuth(clock)
         self.handshakes = Bucket(5, 20, clock)
         self.active = None
@@ -285,7 +289,7 @@ async def websocket(request):
     peer = request.remote or "unknown"
     if state.failures.blocked(peer) or not state.handshakes.take() or len(state.open_sockets) >= 8:
         raise web.HTTPTooManyRequests(text="Try again shortly.")
-    ws = web.WebSocketResponse(heartbeat=10, timeout=1, max_msg_size=MAX_MESSAGE, compress=False)
+    ws = web.WebSocketResponse(timeout=1, max_msg_size=MAX_MESSAGE, compress=False)
     await ws.prepare(request)
     state.open_sockets.add(ws)
     authenticated = False
@@ -309,30 +313,59 @@ async def websocket(request):
         epoch = secrets.token_urlsafe(16)
         next_seq = 1
         pinching = False
+        input_dirty = False
+        last_contact = state.clock()
         messages, work = Bucket(150, 200), Bucket(300, 500)
-        await ws.send_json({"type": "ready", "epoch": epoch, "time": int(time.time() * 1000), "protocol": 5})
+        await ws.send_json({"type": "ready", "epoch": epoch, "time": int(time.time() * 1000), "protocol": 6})
         while not ws.closed:
+            # Recheck the Mac's current setting even while the phone is silent.
             try:
-                incoming = await asyncio.wait_for(ws.receive(), timeout=20)
+                incoming = await ws.receive(timeout=1)
             except asyncio.TimeoutError:
-                await ws.close(code=4008, message=b"Heartbeat timeout")
+                incoming = None
+            if incoming is not None and incoming.type in {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR}:
                 break
-            if incoming.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR}:
+            now = state.clock()
+            if now >= state.token_expires:
+                await ws.close(code=4001, message=b"Pairing expired")
                 break
+            if now - last_contact >= state.connection_timeout_minutes() * 60:
+                await ws.close(code=4008, message=b"Connection timed out")
+                break
+            # Release held input if the app vanishes before its pause arrives.
+            if input_dirty and now - last_contact >= INPUT_RELEASE_SECONDS:
+                state.controller.release_all()
+                pinching = input_dirty = False
+            if incoming is None:
+                continue
             if incoming.type != WSMsgType.TEXT:
                 await ws.close(code=1008, message=b"Text JSON required")
                 break
-            if state.clock() >= state.token_expires:
-                await ws.close(code=4001, message=b"Pairing expired")
-                break
+            last_contact = now
             try:
                 if not messages.take():
                     raise InvalidInput("Input rate exceeded")
                 message = decode(incoming.data)
-                if message.get("type") == "ping":
+                kind = message.get("type")
+                if kind == "ping":
                     fields(message, {"type"})
                     await ws.send_json({"type": "pong"})
                     continue
+                if kind in ("pause", "resume"):
+                    fields(message, {"type", "id"} if kind == "resume" else {"type"})
+                    if kind == "resume":
+                        resume_id = integer(message["id"], 1, 2**53 - 1)
+                    state.controller.release_all()
+                    pinching = input_dirty = False
+                    if kind == "resume":
+                        await ws.send_json({"type": "resumed", "id": resume_id, "time": int(time.time() * 1000)})
+                    continue
+                if kind == "unpair":
+                    fields(message, {"type"})
+                    state.token_hash = None
+                    state.token_expires = 0
+                    await ws.close(code=1000, message=b"Pairing forgotten")
+                    break
                 cost = validate_event(message, epoch, next_seq, time.time() * 1000)
                 if not work.take(cost):
                     raise InvalidInput("Input work rate exceeded")
@@ -344,6 +377,7 @@ async def websocket(request):
                 elif pinching:
                     state.controller.magnify(0, "cancelled")
                     pinching = False
+                input_dirty = True
                 dispatch(state.controller, message)
                 await ws.send_json({"type": "ack", "seq": next_seq})
                 next_seq += 1
@@ -394,9 +428,10 @@ async def shutdown(app):
     await asyncio.gather(*(ws.close(code=1001, message=b"Server stopping") for ws in sockets))
 
 
-def create_app(controller, authority="127.0.0.1:8765", announce=lambda code: None, clock=time.monotonic):
+def create_app(controller, authority="127.0.0.1:8765", announce=lambda code: None, clock=time.monotonic,
+               connection_timeout_minutes=lambda: DEFAULT_CONNECTION_TIMEOUT_MINUTES):
     app = web.Application(client_max_size=MAX_MESSAGE, middlewares=[boundary])
-    app[STATE] = State(controller, authority, announce, clock)
+    app[STATE] = State(controller, authority, announce, clock, connection_timeout_minutes)
     for route in ("/", "/style.css", "/app.js", "/text-sync.js", "/scroll-physics.js"):
         app.router.add_get(route, serve_file)
     app.router.add_post("/pair", pair)

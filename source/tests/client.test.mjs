@@ -49,17 +49,24 @@ test("momentum integration decays consistently at 60 and 120 Hz", () => {
   assert.ok(a.vx < 0.03);
 });
 
-test("release velocity ignores pauses and clamps fast flicks", () => {
+test("release speed fades during a pause and caps fast diagonal flicks", () => {
   const samples = [{ t: 0, x: 0, y: 0 }, { t: 16, x: 1000, y: 1000 }];
   const velocity = releaseVelocity(samples, 16);
-  assert.ok(Math.hypot(velocity.vx, velocity.vy) <= 3.60001);
-  assert.deepEqual(releaseVelocity(samples, 100), { vx: 0, vy: 0 });
+  assert.ok(Math.abs(Math.hypot(velocity.vx, velocity.vy) - 12) < 0.00001);
+  assert.equal(velocity.vx, velocity.vy);
+  assert.equal(releaseVelocity(samples, 68).vy, velocity.vy / 2);
+  assert.deepEqual(releaseVelocity(samples, 96), { vx: 0, vy: 0 });
 });
 
-test("momentum release is 20 percent faster without changing decay timing", () => {
+test("slow releases retain their gain while a fast finish launches a stronger glide", () => {
   const velocity = releaseVelocity([{ t: 0, x: 0, y: 0 }, { t: 20, x: 0, y: 20 }], 20);
   assert.equal(velocity.vy, 1.2);
   assert.equal(velocity.vx, 0);
+
+  const samples = [{ t: 0, x: 0, y: 0 }, { t: 40, x: 0, y: 8 }, { t: 80, x: 0, y: 16 }, { t: 100, x: 0, y: 76 }];
+  const flick = releaseVelocity(samples, 100);
+  assert.ok(Math.abs(flick.vy - 9.6) < 0.00001);
+  assert.equal(flick.vx, 0);
 });
 
 // Small DOM/WebSocket harness runs the actual app handlers, with no browser or
@@ -139,10 +146,10 @@ async function harness(horizontal = "scroll", touchInput = false, options = {}) 
       FakeSocket.instances.push(this);
     }
     send(raw) { this.sent.push(JSON.parse(raw)); }
-    close(code = 1000) { this.readyState = 3; this.emit("close", { code }); }
+    drop(code = 1000) { this.readyState = 3; this.emit("close", { code }); }
     open() {
       this.readyState = 1; this.emit("open");
-      this.emit("message", { data: JSON.stringify({ type: "ready", epoch: `epoch-${FakeSocket.instances.length}`, time: Date.now(), protocol: 5 }) });
+      this.emit("message", { data: JSON.stringify({ type: "ready", epoch: `epoch-${FakeSocket.instances.length}`, time: Date.now(), protocol: 6 }) });
     }
   }
   const storage = new Map([["recline-token", "test-token"]]);
@@ -167,9 +174,9 @@ async function harness(horizontal = "scroll", touchInput = false, options = {}) 
   for (let i = 0; i < 6; i++) await Promise.resolve();
   if (FakeSocket.instances[0]) FakeSocket.instances[0].open();
   return {
-    get, doc, FakeSocket, intervals, historyChanges, pairRequests, preferences,
+    get, doc, win, FakeSocket, intervals, historyChanges, pairRequests, preferences,
     get socket() { return FakeSocket.instances.at(-1); },
-    events() { return this.socket.sent.filter(message => !["auth", "ping"].includes(message.type)); },
+    events() { return this.socket.sent.filter(message => !["auth", "ping", "pause", "resume", "unpair"].includes(message.type)); },
     input(text, detail = {}) {
       const field = get("typing"); field.value = ANCHOR + text;
       field.setSelectionRange(field.value.length, field.value.length);
@@ -264,7 +271,7 @@ test("click, caret movement, shortcuts and reconnect reset typing context", asyn
     assert.equal(h.events().at(-1).delete, 0);
     h.doc.hidden = true; h.doc.emit("visibilitychange");
     assert.equal(field.value, ANCHOR);
-    h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
+    h.socket.drop(4008); h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
     assert.equal(h.events().length, 0);
     h.input("after reconnect");
     assert.equal(h.events()[0].seq, 1);
@@ -280,6 +287,37 @@ test("congested connection drops input and clears context", async () => {
     assert.equal(h.events().length, 0);
     assert.equal(h.get("typing").value, ANCHOR);
     assert.equal(h.get("keyboard").disabled, true);
+    assert.equal(h.socket.readyState, h.FakeSocket.OPEN);
+  } finally { h.restore(); }
+});
+
+test("a hidden page pauses input and resumes the same connection after the Mac acknowledges", async () => {
+  const h = await harness();
+  try {
+    const socket = h.socket;
+    h.input("before");
+    h.doc.hidden = true;
+    h.doc.emit("visibilitychange");
+    h.win.emit("pagehide");
+    h.advance(30_000);
+    for (const fn of h.intervals.values()) fn();
+    assert.equal(socket.readyState, h.FakeSocket.OPEN);
+    assert.deepEqual(socket.sent.map(message => message.type), ["auth", "edit", "pause"]);
+    assert.equal(h.get("typing").value, ANCHOR);
+
+    h.doc.hidden = false;
+    h.doc.emit("visibilitychange");
+    h.win.emit("pageshow");
+    assert.equal(h.FakeSocket.instances.length, 1);
+    const resume = socket.sent.at(-1);
+    assert.equal(resume.type, "resume");
+    assert.equal(h.get("typing").disabled, true);
+    socket.emit("message", { data: JSON.stringify({ type: "resumed", id: resume.id, time: Date.now() }) });
+    assert.equal(h.get("typing").disabled, false);
+    h.input("after");
+    assert.deepEqual(h.events().map(({ text, seq, epoch }) => [text, seq, epoch]), [
+      ["before", 1, "epoch-1"], ["after", 2, "epoch-1"],
+    ]);
   } finally { h.restore(); }
 });
 
@@ -289,7 +327,7 @@ test("late composition after reconnect cannot replay text from the old connectio
     const field = h.get("typing");
     field.emit("compositionstart"); h.input("old composition", { isComposing: true });
     h.doc.hidden = true; h.doc.emit("visibilitychange");
-    h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
+    h.socket.drop(4008); h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
     field.emit("compositionend");
     h.input("old composition", { inputType: "insertFromComposition" }); h.tasks();
     assert.equal(h.events().length, 0);
@@ -388,6 +426,29 @@ test("flick glides after release with decreasing deltas and ends naturally", asy
   } finally { h.restore(); }
 });
 
+test("a fast flick travels farther and keeps long-frame events within the server limit", async () => {
+  const h = await harness();
+  try {
+    const swipe = swipeTouches(h, 2);
+    swipe.move(0, -60);
+    swipe.move(0, -120);
+    swipe.lift(0, -120);
+    assert.deepEqual(h.events().map(event => event.dy), [-60, -60, 0]);
+
+    h.frame(48);
+    const firstFrame = h.events().slice(3);
+    assert.deepEqual(firstFrame.map(event => event.phase), ["momentum_began", "momentum_changed", "momentum_changed"]);
+    assert.ok(firstFrame.reduce((distance, event) => distance - event.dy, 0) > 500);
+
+    for (let i = 0; h.frameCount && i < 150; i++) h.frame();
+    const glide = h.events().slice(3);
+    assert.ok(glide.every(event => event.dy >= -200 && event.dy <= 0 && event.dx === 0));
+    assert.ok(glide.reduce((distance, event) => distance - event.dy, 0) > 3000);
+    assert.equal(glide.at(-1).phase, "momentum_ended");
+    assert.equal(h.frameCount, 0);
+  } finally { h.restore(); }
+});
+
 test("resting before release and cancelled touches do not launch momentum", async () => {
   for (const [pause, cancelled] of [[100, false], [0, true]]) {
     const h = await harness();
@@ -422,7 +483,7 @@ test("backgrounding or stalled frames cannot replay a momentum tail on reconnect
       h.frame(); assert.equal(h.events().length, count);
       assert.equal(h.frameCount, 0);
       if (hidden) {
-        h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open(); h.frame();
+        h.socket.drop(4008); h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open(); h.frame();
         assert.equal(h.events().length, 0);
       }
     } finally { h.restore(); }
@@ -524,7 +585,7 @@ test("unfinished swipe is discarded across background and reconnect", async () =
   try {
     const swipe = swipeTouches(h, 3); swipe.move(20, 0);
     h.doc.hidden = true; h.doc.emit("visibilitychange");
-    h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
+    h.socket.drop(4008); h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
     swipe.move(100, 0); swipe.lift(100, 0); h.frame();
     assert.equal(h.events().length, 0);
   } finally { h.restore(); }
@@ -627,7 +688,7 @@ test("a controller failure is explained instead of silently losing a gesture", a
   const h = await harness();
   try {
     h.get("gesture-mission_control").emit("click");
-    h.socket.close(1011);
+    h.socket.drop(1011);
     assert.match(h.get("gesture-feedback").textContent, /Mac input failed/);
     assert.match(h.get("gesture-feedback").textContent, /Accessibility/);
   } finally { h.restore(); }
@@ -715,7 +776,7 @@ test("disconnect clears drag state and never replays a mouse-down after reconnec
     h.get("click-left").emit("pointerdown", { pointerId: 99, pointerType: "touch" });
     h.doc.hidden = true; h.doc.emit("visibilitychange");
     assert.equal(h.get("click-left").attributes.get("aria-pressed"), "false");
-    h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open(); h.frame();
+    h.socket.drop(4008); h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open(); h.frame();
     assert.equal(h.events().length, 0);
     tapPad(h); assert.equal(h.events()[0].type, "click");
   } finally { h.restore(); }
@@ -788,7 +849,7 @@ test("expired QR and already-connected phone errors do not retry or replay input
       assert.equal(h.FakeSocket.instances.length, 0);
       assert.equal(h.get("pairing").hidden, false);
       assert.equal(h.get("pair-button").disabled, false);
-      assert.match(h.get("pair-error").textContent, failure === 401 ? /expired/ : /Another controller/);
+      assert.match(h.get("pair-error").textContent, failure === 401 ? /expired/ : /A phone is still connected/);
     } finally { h.restore(); }
   }
 });
@@ -800,7 +861,7 @@ test("HTTPS QR pairing uses WSS and reconnects without downgrading", async () =>
     assert.equal(h.socket.url, "wss://127.0.0.1:8765/ws");
     assert.deepEqual(h.pairRequests, [{ url: "/pair", code: "012345", historyCleared: true }]);
     h.doc.hidden = true; h.doc.emit("visibilitychange");
-    h.doc.hidden = false; h.doc.emit("visibilitychange");
+    h.socket.drop(4008); h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
     assert.equal(h.socket.url, "wss://127.0.0.1:8765/ws");
     assert.equal(h.events().length, 0);
   } finally { h.restore(); }
@@ -887,7 +948,7 @@ test("pinch state is discarded across disconnect and backgrounding",async()=>{
   try {
     const gesture=pinch(h,true); gesture.move(85,215);
     h.doc.hidden=true; h.doc.emit("visibilitychange");
-    h.doc.hidden=false; h.doc.emit("visibilitychange"); h.socket.open();
+    h.socket.drop(4008); h.doc.hidden=false; h.doc.emit("visibilitychange"); h.socket.open();
     gesture.move(50,250); gesture.end(50,250);
     assert.equal(h.events().length,0);
   } finally {h.restore();}
@@ -977,7 +1038,7 @@ test("mode changes, cancellation and reconnect discard unfinished one-finger scr
       if (action === "switch") h.get("one-finger-scroll").emit("click");
       else if (action === "background") {
         h.doc.hidden = true; h.doc.emit("visibilitychange");
-        h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
+        h.socket.drop(4008); h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open();
       } else pad.emit(action, singlePoint(140, 120));
       const count = h.events().length;
       pad.emit("pointerup", singlePoint(140, 120)); h.frame();
@@ -1104,7 +1165,7 @@ test("Automatic mode changes and backgrounding end pan momentum without replay",
       assert.equal(h.events().length, count);
       assert.equal(h.frameCount, 0);
       if (background) {
-        h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open(); h.frame();
+        h.socket.drop(4008); h.doc.hidden = false; h.doc.emit("visibilitychange"); h.socket.open(); h.frame();
         assert.equal(h.events().length, 0);
       } else assert.equal(h.events().at(-1).phase, "momentum_ended");
     } finally { h.restore(); }

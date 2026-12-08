@@ -134,7 +134,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.controller = MockInputController()
         self.now = [time.monotonic()]
-        self.app = create_app(self.controller, clock=lambda: self.now[0])
+        self.timeout_minutes = 1
+        self.app = create_app(self.controller, clock=lambda: self.now[0],
+                              connection_timeout_minutes=lambda: self.timeout_minutes)
         self.state = self.app[STATE]
         self.client = TestClient(TestServer(self.app))
         await self.client.start_server()
@@ -155,7 +157,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         await ws.send_json({"type": "auth", "token": token})
         ready = await ws.receive_json(timeout=2)
         self.assertEqual(ready["type"], "ready")
-        self.assertEqual(ready["protocol"], 5)
+        self.assertEqual(ready["protocol"], 6)
         return ws, ready["epoch"], token
 
     async def event(self, ws, epoch, seq=1, **payload):
@@ -346,6 +348,47 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.now[0] = self.state.token_expires + 1
         await ws.send_json({"type": "ping"})
         self.assertEqual((await ws.receive(timeout=2)).data, 4001)
+
+    async def test_mac_timeout_changes_apply_to_the_existing_connection(self):
+        ws, epoch, token = await self.authenticated()
+        self.timeout_minutes = 3
+        self.now[0] += 61
+        await ws.send_json({"type": "ping"})
+        self.assertEqual(await ws.receive_json(timeout=2), {"type": "pong"})
+
+        self.now[0] += 61
+        self.timeout_minutes = 1
+        self.assertEqual((await ws.receive(timeout=2)).data, 4008)
+        self.assertTrue(self.state.valid_token(token))
+        _, new_epoch, _ = await self.authenticated(token)
+        self.assertNotEqual(new_epoch, epoch)
+
+    async def test_pause_releases_input_and_resume_keeps_the_same_session(self):
+        ws, epoch, token = await self.authenticated()
+        await self.event(ws, epoch, type="button", button="left", state="down", count=1)
+        await ws.send_json({"type": "pause"})
+        await ws.send_json({"type": "ping"})
+        self.assertEqual(await ws.receive_json(timeout=2), {"type": "pong"})
+        self.assertEqual(self.controller.calls[-1], ("release_all",))
+
+        self.now[0] += 59
+        await ws.send_json({"type": "resume", "id": 7})
+        resumed = await ws.receive_json(timeout=2)
+        self.assertEqual((resumed["type"], resumed["id"]), ("resumed", 7))
+        result = await self.event(ws, epoch, 2, type="move", dx=1, dy=2)
+        self.assertEqual(json.loads(result.data), {"type": "ack", "seq": 2})
+
+        await ws.send_json({"type": "unpair"})
+        self.assertEqual((await ws.receive(timeout=2)).data, 1000)
+        self.assertFalse(self.state.valid_token(token))
+
+    async def test_silence_releases_held_input_before_the_connection_timeout(self):
+        ws, epoch, _ = await self.authenticated()
+        await self.event(ws, epoch, type="button", button="left", state="down", count=1)
+        self.now[0] += 6
+        await ws.send_json({"type": "ping"})
+        self.assertEqual(await ws.receive_json(timeout=2), {"type": "pong"})
+        self.assertEqual(self.controller.calls[-1], ("release_all",))
 
     async def test_magnify_dispatch_and_repeated_begin_rejected(self):
         ws, epoch, _ = await self.authenticated()
