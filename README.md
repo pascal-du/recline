@@ -182,6 +182,8 @@ These require deliberate live input initiated by you. They are **not claimed as 
 
 ## Build the macOS app from source
 
+Use Python 3.11 or later for the build environment, as required by Pillow 13.
+
 If you already run the app from source using `.venv`, install the build dependencies into that environment before building:
 
 ```sh
