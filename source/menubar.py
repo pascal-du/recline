@@ -16,7 +16,7 @@ from ApplicationServices import AXIsProcessTrusted
 
 from app_runtime import LocalServer
 from controller import MockInputController
-from server import CONNECTION_TIMEOUT_MINUTES, private_ipv4
+from server import CONNECTION_TIMEOUT_MINUTES, PairingStore, private_ipv4
 from tls_identity import CertificateStore, certificate_profile
 
 BUNDLE_ID = "local.recline.remote"
@@ -377,7 +377,8 @@ def smoke_test():
     temporary = tempfile.TemporaryDirectory(prefix="recline-https-smoke-")
     store = CertificateStore(temporary.name)
     mock = MockInputController()
-    service = LocalServer("127.0.0.1", port, controller_factory=lambda: mock, certificate_store=store)
+    service = LocalServer("127.0.0.1", port, controller_factory=lambda: mock, certificate_store=store,
+                          pairing_store=PairingStore(Path(temporary.name) / "pairing.json"))
     service.start()
     try:
         deadline = time.monotonic() + 12

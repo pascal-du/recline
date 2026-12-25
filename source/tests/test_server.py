@@ -9,8 +9,8 @@ from aiohttp import WSMsgType, WSServerHandshakeError
 from aiohttp.test_utils import TestClient, TestServer
 
 from controller import MockInputController
-from server import (STATE, Bucket, FailedAuth, InvalidInput, create_app, decode,
-                    local_ip, private_ipv4, validate_event)
+from server import (STATE, Bucket, FailedAuth, InvalidInput, PairingStore, create_app, decode,
+                    local_hostname, local_ip, private_ipv4, validate_event)
 
 
 class ValidationTests(unittest.TestCase):
@@ -129,6 +129,26 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "--host"):
                 local_ip()
 
+    def test_local_hostname_uses_the_bonjour_label(self):
+        with patch("server.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "Pascals-MacBook-Pro\n")):
+            self.assertEqual(local_hostname(), "pascals-macbook-pro.local")
+        with patch("server.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "bad name\n")):
+            self.assertIsNone(local_hostname())
+
+    def test_pairing_store_keeps_only_a_hash_and_rejects_corrupt_files(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            store = PairingStore(Path(directory) / "pairing.json")
+            digest = b"\x11" * 32
+            store.save(digest)
+            self.assertEqual(store.load(), digest)
+            self.assertNotIn("token", store.path.read_text().replace("token_hash", ""))
+            store.path.write_text("{")
+            self.assertIsNone(store.load())
+            store.clear()
+            self.assertFalse(store.path.exists())
+
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -183,6 +203,22 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(WSServerHandshakeError):
                 await self.client.ws_connect("/ws", headers=headers)
 
+    async def test_stable_local_name_is_accepted_alongside_the_ip(self):
+        port = self.client.server.port
+        name = f"mac.local:{port}"
+        self.state.aliases = (name,)
+        response = await self.client.get("/", headers={"Host": name})
+        self.assertEqual(response.status, 200)
+        self.assertIn(f"ws://{name}", response.headers["Content-Security-Policy"])
+        paired = await self.client.post("/pair", headers={"Host": name, "Origin": f"http://{name}"},
+                                        json={"code": self.state.code})
+        self.assertEqual(paired.status, 200)
+        mismatch = await self.client.post("/pair", headers={"Host": name, "Origin": f"http://{self.state.authority}"},
+                                          json={"code": self.state.code})
+        self.assertEqual(mismatch.status, 403)
+        ip_page = await self.client.get("/")
+        self.assertEqual(ip_page.status, 200)
+
     async def test_pairing_expiry_one_use_and_token_entropy(self):
         old_code = self.state.code
         self.now[0] += 121
@@ -197,9 +233,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(token), 43)
         self.assertTrue(self.state.valid_token(token))
         self.assertNotEqual(self.state.token_hash, token)
-        # The old expiry is invalid even if randomness happened to produce the same code.
-        self.now[0] = self.state.token_expires + 1
-        self.assertFalse(self.state.valid_token(token))
+        self.now[0] += 13 * 60 * 60
+        self.assertTrue(self.state.valid_token(token))
 
     async def test_failed_pairing_is_rate_limited(self):
         wrong = "abcdef"
@@ -341,13 +376,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         result = await self.event(ws, epoch, type="scroll", dx=0, dy=0, phase="arbitrary")
         self.assertEqual(result.data, 1008)
 
-    async def test_heartbeat_and_session_expiration(self):
-        ws, _, _ = await self.authenticated()
+    async def test_heartbeat_keeps_a_remembered_pairing(self):
+        ws, _, token = await self.authenticated()
         await ws.send_json({"type": "ping"})
         self.assertEqual(await ws.receive_json(timeout=2), {"type": "pong"})
-        self.now[0] = self.state.token_expires + 1
         await ws.send_json({"type": "ping"})
-        self.assertEqual((await ws.receive(timeout=2)).data, 4001)
+        self.assertEqual(await ws.receive_json(timeout=2), {"type": "pong"})
+        self.assertTrue(self.state.valid_token(token))
 
     async def test_mac_timeout_changes_apply_to_the_existing_connection(self):
         ws, epoch, token = await self.authenticated()

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import ssl
 import tempfile
 import uuid
@@ -31,8 +32,23 @@ class TLSIdentity:
     fingerprint: str
 
 
+DNS_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
 def default_directory():
     return Path.home() / "Library/Application Support/Recline/HTTPS"
+
+
+def normalized_dns_names(dns_names):
+    names = []
+    for value in dns_names:
+        if type(value) is not str:
+            raise ValueError("Certificate DNS names must be strings")
+        name = value.strip().lower().rstrip(".")
+        if not DNS_NAME.fullmatch(name):
+            raise ValueError("Certificate DNS names must be local hostnames")
+        names.append(name)
+    return tuple(sorted(set(names)))
 
 
 def certificate_profile(certificate_der, name):
@@ -86,14 +102,15 @@ class CertificateStore:
         self.directory = Path(directory) if directory is not None else default_directory()
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
-    def ensure(self, host, context=None):
-        """Reuse the CA; renew a short-lived leaf for the selected IP as needed.
+    def ensure(self, host, context=None, dns_names=()):
+        """Reuse the CA; renew a short-lived leaf for the selected IP and names.
 
         Corrupt/expired existing roots fail closed instead of silently replacing
         an identity the user has already trusted on their phone.
         """
         try:
             address = ipaddress.IPv4Address(host)
+            names = normalized_dns_names(dns_names)
             if self.directory.is_symlink():
                 raise ValueError("Certificate folder must not be a symlink")
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -102,12 +119,12 @@ class CertificateStore:
             with os.fdopen(descriptor, "wb") as lock:
                 os.fchmod(lock.fileno(), 0o600)
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                return self._ensure(address, context)
+                return self._ensure(address, context, names)
         except Exception as exc:
             raise CertificateError("HTTPS certificate setup failed. Check Recline's certificate files and system date; "
                                    "the server has not fallen back to HTTP.") from exc
 
-    def _ensure(self, address, context):
+    def _ensure(self, address, context, dns_names=()):
         now = self.clock()
         if self.directory.is_symlink():
             raise ValueError("Certificate folder must not be a symlink")
@@ -160,7 +177,9 @@ class CertificateStore:
             if leaf.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo) != _public(leaf_key):
                 raise ValueError("Server key mismatch")
             names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            current_dns = tuple(sorted(name.lower() for name in names.get_values_for_type(x509.DNSName)))
             renew = (names.get_values_for_type(x509.IPAddress) != [address]
+                     or current_dns != dns_names
                      or not leaf.not_valid_before_utc <= now < leaf.not_valid_after_utc - timedelta(days=7))
         if renew:
             leaf_key = ec.generate_private_key(ec.SECP256R1())
@@ -170,7 +189,8 @@ class CertificateStore:
                     .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
                     .not_valid_after(min(now + timedelta(days=90), root.not_valid_after_utc))
                     .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-                    .add_extension(x509.SubjectAlternativeName([x509.IPAddress(address)]), critical=False)
+                    .add_extension(x509.SubjectAlternativeName(
+                        [x509.IPAddress(address), *[x509.DNSName(name) for name in dns_names]]), critical=False)
                     .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
                     .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, False, False), critical=True)
                     .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(root_key.public_key()), critical=False)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field, replace
+import ipaddress
 import threading
 import time
 
@@ -10,7 +11,8 @@ from aiohttp import web
 
 from controller import MacInputController
 from server import (CONNECTION_TIMEOUT_MINUTES, DEFAULT_CONNECTION_TIMEOUT_MINUTES,
-                    PAIR_TTL, STATE, create_app, local_ip, private_ipv4)
+                    PAIR_TTL, STATE, PairingStore, authority_for, create_app, local_hostname,
+                    local_ip, private_ipv4)
 from tls_identity import CertificateStore, CertificateError
 
 
@@ -37,11 +39,14 @@ class ServerSnapshot:
 
 class LocalServer:
     def __init__(self, host=None, port=8765, controller_factory=MacInputController,
-                 ip_resolver=local_ip, certificate_store=None,
-                 connection_timeout_minutes=DEFAULT_CONNECTION_TIMEOUT_MINUTES):
+                 ip_resolver=local_ip, certificate_store=None, pairing_store=None,
+                 connection_timeout_minutes=DEFAULT_CONNECTION_TIMEOUT_MINUTES,
+                 hostname_resolver=local_hostname):
         self.host, self.port = host, port
         self.controller_factory, self.ip_resolver = controller_factory, ip_resolver
+        self.hostname_resolver = hostname_resolver
         self.certificate_store = certificate_store or CertificateStore()
+        self.pairing_store = pairing_store or PairingStore()
         self._lock = threading.RLock()
         self.set_connection_timeout(connection_timeout_minutes)
         self._snapshot = ServerSnapshot()
@@ -121,41 +126,74 @@ class LocalServer:
             with self._lock:
                 self._loop = self._wake = None
 
+    def _phone_identity(self, host):
+        if ipaddress.IPv4Address(host).is_loopback:
+            return host, (), ()
+        hostname = None
+        try:
+            hostname = self.hostname_resolver()
+        except Exception:
+            hostname = None
+        if not hostname:
+            return host, (), ()
+        return hostname, (host,), (hostname,)
+
     async def _serve(self):
         wake = asyncio.Event()
         with self._lock:
             self._wake = wake
+        while not self._stop.is_set():
+            if not await self._serve_bound(wake):
+                break
+        self._publish(phase="stopped", url="", code="", connected=False)
+
+    async def _serve_bound(self, wake):
         if self._stop.is_set():
-            return
+            return False
         host = private_ipv4(self.host) if self.host else self.ip_resolver()
         if self._stop.is_set():
-            return
-        tls = self.certificate_store.ensure(host)
+            return False
+        phone_host, fallback_hosts, dns_names = self._phone_identity(host)
+        tls = self.certificate_store.ensure(host, dns_names=dns_names)
         self._publish(certificate_der=tls.certificate_der, certificate_name=tls.name,
                       certificate_fingerprint=tls.fingerprint)
         if self._stop.is_set():
-            return
+            return False
         controller = self.controller_factory()
         if self._stop.is_set():
             controller.release_all()
-            return
-        authority = host if self.port == 443 else f"{host}:{self.port}"
+            return False
+        authority = authority_for(phone_host, self.port)
+        aliases = tuple(authority_for(name, self.port) for name in fallback_hosts)
 
         def announce(code):
             self._publish(code=code, expires=time.monotonic() + PAIR_TTL)
 
-        app = create_app(controller, authority, announce, connection_timeout_minutes=self.connection_timeout)
+        app = create_app(controller, authority, announce, connection_timeout_minutes=self.connection_timeout,
+                         pairing_store=self.pairing_store, aliases=aliases)
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=1)
+        rebound = False
         try:
             await runner.setup()
             await web.TCPSite(runner, host, self.port, ssl_context=tls.context).start()
             self._publish(phase="running", url=f"https://{authority}", message="", error_kind="")
             next_certificate_check = time.monotonic() + 3600
+            next_network_check = time.monotonic() + 2
             while not self._stop.is_set():
                 if time.monotonic() >= next_certificate_check:
                     # Reload in place for new TLS handshakes; existing sessions stay open.
-                    self.certificate_store.ensure(host, context=tls.context)
+                    self.certificate_store.ensure(host, context=tls.context, dns_names=dns_names)
                     next_certificate_check = time.monotonic() + 3600
+                if self.host is None and time.monotonic() >= next_network_check:
+                    try:
+                        current = self.ip_resolver()
+                    except (RuntimeError, OSError, ValueError):
+                        current = host
+                    current_phone, current_fallback, current_dns = self._phone_identity(current)
+                    if current != host or current_phone != phone_host or current_dns != dns_names:
+                        rebound = True
+                        break
+                    next_network_check = time.monotonic() + 2
                 self._publish(connected=app[STATE].active is not None)
                 try:
                     await asyncio.wait_for(wake.wait(), timeout=0.25)
@@ -167,4 +205,4 @@ class LocalServer:
                 controller.release_all()
             finally:
                 await runner.cleanup()
-        self._publish(phase="stopped", url="", code="", connected=False)
+        return rebound and not self._stop.is_set()

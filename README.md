@@ -10,18 +10,20 @@ Use **Recline.app** from the companion `Recline-macOS-arm64.zip`. This build is 
 2. Unzip the app, move it to **Applications**, then open **Recline**.
 3. On first use, allow **Recline** in **System Settings → Privacy & Security → Accessibility**. The setup window has a button to open that pane. If Recline is not listed, use **+** to add the app from Applications. Recline retries automatically after permission is granted. Permission previously granted to Terminal does not cover this app.
 4. On the first phone connection, choose **Set up HTTPS on iPhone…** in Recline and follow the certificate setup below.
-5. With the iPhone on the same Wi-Fi, point its Camera at the QR code and tap the link. Safari opens the Mac's HTTPS address and pairs automatically. There is no code to type.
+5. With the iPhone on the same Wi-Fi, point its Camera at the QR code and tap the link. Safari opens the Mac's stable `.local` address and pairs automatically. There is no code to type.
 6. Close the QR window when finished pairing. Recline stays in the menu bar and continues serving the phone. Choose **Quit Recline** from its menu (or **⌘Q** in its window) to stop the server and disconnect the phone.
 
-The menu includes **Show pairing QR code**, the current address and code, **Stop/Start server**, **Restart server**, and **Network settings**. Codes expire after two minutes and rotate after use. Scan the current QR if an old scan has expired. A connected phone must disconnect before another can pair. Existing Safari tabs can reconnect with their tab's token while Recline remains running. Quitting or restarting revokes those tokens.
+The menu includes **Show pairing QR code**, the current address and code, **Stop/Start server**, **Restart server**, and **Network settings**. Codes expire after two minutes and rotate after use. Scan the current QR if an old scan has expired. A connected phone must disconnect before another can pair. A previously paired phone can reconnect with its saved token after the page is closed, and after Recline is quit or restarted. Use **Forget pairing** on the phone to revoke that trust.
 
 Choose **Recline menu → Connection timeout** to set how long the Mac holds a connection after the phone stops sending messages. Options are 1, 3, 5, 10, 15, or 30 minutes, and 1, 2, or 4 hours. The default is 1 minute. The choice is saved and takes effect on the current connection.
 
-The QR contains `https://MAC_IP:PORT/#pair=123456`. The six-digit code is in the URL fragment, which is not sent in HTTP requests or referrers. The page removes it from the current history entry before submitting it to the local pairing endpoint. Long-lived session tokens never appear in QR codes or URLs. QR generation uses macOS Core Image locally, without an external QR service.
+The QR contains `https://MAC_NAME.local:PORT/#pair=123456`. That Bonjour name stays the same when the Mac's Wi-Fi IP changes, so a Home Screen icon can keep opening Recline. If the name does not resolve, the current IP address still works as a fallback. The six-digit code is in the URL fragment, which is not sent in HTTP requests or referrers. The page removes it from the current history entry before submitting it to the local pairing endpoint. Long-lived session tokens never appear in QR codes or URLs. QR generation uses macOS Core Image locally, without an external QR service.
+
+To keep Recline on the iPhone Home Screen, open the QR link in Safari, tap **Share**, then **Add to Home Screen**. Safari and the Home Screen icon keep separate saved pairings, so pair once from the icon. After that, opening the icon reconnects with the remembered token, including after the Mac's IP changes.
 
 The server runs on a worker thread **inside the app process**. Normal quit releases held input and closes the listening socket. There is no detached server subprocess to survive a quit or Force Quit. Force Quit bypasses graceful input cleanup, so use the app's Quit command when possible. An existing unrelated server is never killed automatically; a port conflict is reported in the app.
 
-Automatic address discovery uses the existing private-interface logic. Use **Network settings** to select a private IPv4 address or another port if needed; leave the address blank for automatic selection. Allow incoming connections if macOS Firewall asks. This locally built app has an ad-hoc signature, rather than a Developer ID signature/notarization. The bundle declares macOS 12 or later; it was built on macOS 14.4 and has not been tested on older systems or Intel Macs.
+Automatic address discovery uses the existing private-interface logic. If the Wi-Fi IP changes while Recline is running, the menu-bar app rebinds to the new address and keeps the same `.local` name. Use **Network settings** to select a private IPv4 address or another port if needed; leave the address blank for automatic selection. Allow incoming connections if macOS Firewall asks. This locally built app has an ad-hoc signature, rather than a Developer ID signature/notarization. The bundle declares macOS 12 or later; it was built on macOS 14.4 and has not been tested on older systems or Intel Macs.
 
 ## One-time iPhone HTTPS setup
 
@@ -53,11 +55,11 @@ The first start creates `.venv` and installs `requirements.txt` from PyPI, so **
 
 1. Grant **System Settings → Privacy & Security → Accessibility** to the terminal or app launching the server, and Python if macOS lists it separately. The server checks permission and exits with instructions if it is missing. Restart the command after granting permission. Never use `sudo`.
 2. Keep the terminal running. It prints the Mac's LAN URL and a six-digit pairing code.
-3. Open that exact URL in Safari on the iPhone, e.g. `https://192.168.1.25:8765`. The phone needs the certificate setup above first; export it with `./start.sh --export-profile /path/to/Recline-iPhone-HTTPS.mobileconfig`.
+3. Open that exact URL in Safari on the iPhone, e.g. `https://mac-name.local:8765`. If the name does not resolve, use the printed IP fallback. The phone needs the certificate setup above first; export it with `./start.sh --export-profile /path/to/Recline-iPhone-HTTPS.mobileconfig`.
 4. Enter the current code. Codes expire after **two minutes** and are replaced automatically. A successful pairing consumes the code and prints a new one.
 5. Focus a field on the Mac. Tap **Keyboard** on the phone and type. Input appears on the Mac without a send button.
 
-Stop the server with **Ctrl-C**. This disconnects the phone and releases synthetic input state. Restarting revokes all previous pairing tokens.
+Stop the server with **Ctrl-C**. This disconnects the phone and releases synthetic input state. Restarting keeps the remembered pairing token, so the same phone can reconnect without a new code. Use **Forget pairing** on the phone to revoke it.
 
 Address detection first checks the default route, then falls back to active physical interfaces if route lookup fails or a VPN has no usable address. If multiple private interfaces are active, or detection fails, choose the Wi-Fi IPv4 address from System Settings → Wi-Fi → Details → TCP/IP:
 
@@ -65,7 +67,7 @@ Address detection first checks the default route, then falls back to active phys
 ./start.sh --host 192.168.1.25
 ```
 
-The server binds only that interface, on port 8765 by default. `--port 9000` changes the port. It refuses public, wildcard, multicast, and non-IPv4 bind addresses. A loopback address is supported for local testing but is not reachable from an iPhone. If prompted by macOS Firewall, allow incoming connections for Python on your trusted network. Guest Wi-Fi/client isolation can prevent devices communicating.
+The server binds only that interface, on port 8765 by default. `--port 9000` changes the port. It refuses public, wildcard, multicast, and non-IPv4 bind addresses. The phone address uses this Mac's Bonjour name, such as `mac-name.local`, and the current IP remains accepted as a fallback. A loopback address is supported for local testing but is not reachable from an iPhone. If the Wi-Fi IP changes while the Terminal server is running, stop it with **Ctrl-C** and start it again. If prompted by macOS Firewall, allow incoming connections for Python on your trusted network. Guest Wi-Fi/client isolation can prevent devices communicating.
 
 To preview without controlling the Mac or needing Accessibility:
 
@@ -106,7 +108,7 @@ PIP_NO_INDEX=1 PIP_FIND_LINKS=/path/to/wheelhouse ./start.sh
 | ↺ beside the typing field | Clear the phone's typing context after changing Mac focus directly |
 | Settings | Cursor sensitivity; two-finger horizontal Automatic/Pages/Scroll mode; disconnect and forget pairing |
 
-A tap must finish within 280 ms with no more than 6 CSS pixels of movement per finger. Cursor and scroll deltas are batched once per animation frame. Scroll events retain fractional pixel deltas and have explicit began/changed/ended phases. Two-finger movement is sampled once per frame, after both fingers update, to reduce jitter. One, two and three fingers are supported. Holding Left click while moving one finger on the trackpad supports text selection and dragging objects. Four-finger gestures remain outside this MVP. Scroll direction follows finger movement; individual Mac apps may interpret horizontal scrolling differently.
+A tap must finish within 280 ms with no more than 6 CSS pixels of movement per finger. Cursor and scroll deltas are sent as soon as the touch sample arrives. Scroll events retain fractional pixel deltas and have explicit began/changed/ended phases. Two-finger movement is sampled after both fingers update, to reduce jitter. One, two and three fingers are supported. Holding Left click while moving one finger on the trackpad supports text selection and dragging objects. Four-finger gestures remain outside this MVP. Scroll direction follows finger movement; individual Mac apps may interpret horizontal scrolling differently.
 
 The trackpad resizes using `visualViewport` when the software keyboard opens. Safe-area padding and 44px button targets accommodate one-handed use. Pinch/scroll/selection are suppressed inside the trackpad. The shortcut strip itself can scroll horizontally.
 
@@ -120,20 +122,20 @@ The textarea keeps a temporary suffix of up to 96 graphemes / 256 UTF-16 units. 
 
 If you change the Mac's focus/caret using its physical mouse or keyboard, tap **↺** before continuing. The app cannot observe external focus changes. It also cannot reconcile edits independently made by a target app, so disable that app's own autocorrection if it conflicts with iPhone predictions. Backspace grapheme behavior and Unicode event handling vary by target application; some games, terminals, secure fields, and apps that ignore Quartz Unicode events may behave differently. iOS autocorrection, prediction, and dictation remain browser/OS dependent; they need physical-device verification.
 
-When Safari goes into the background, Recline pauses input and leaves the connection open. Returning to the tab resumes the same connection if it is still open, or reconnects with the pairing token. Either path starts with a fresh typing buffer and clears pending gestures. Input that failed during a connection loss must be typed again. A pairing token lasts up to 12 hours and is stored in the tab's `sessionStorage` (or memory if storage is unavailable). Sensitivity and scroll preferences are saved in `localStorage`.
+When Safari goes into the background, Recline pauses input and leaves the connection open. Returning to the tab resumes the same connection if it is still open, or reconnects with the pairing token. Either path starts with a fresh typing buffer and clears pending gestures. Input that failed during a connection loss must be typed again. The pairing token is stored in `localStorage` (or memory if storage is unavailable) and remains valid until pairing is forgotten. Sensitivity and scroll preferences are saved in `localStorage`.
 
 ## Network and security
 
 **HTTPS and secure WebSockets are the default.** They require the iPhone certificate setup above. Never port-forward or expose this server to the internet. The private-interface check is not a firewall; other devices on the local network can still reach the server. Plain HTTP is available only for explicit mock-input CLI previews.
 
-- Input requires a one-use, two-minute pairing code and a cryptographically random 256-bit session token. The server stores a token hash. Pairing a replacement phone while disconnected invalidates the prior token; a connected controller blocks replacement pairing.
+- Input requires a one-use, two-minute pairing code and a cryptographically random 256-bit session token. The server stores only a token hash, including across restarts, in an owner-only file under Application Support. Pairing a replacement phone while disconnected invalidates the prior token; a connected controller blocks replacement pairing. Forget pairing on the phone deletes the saved hash.
 - One authenticated socket owns input at a time. Additional sockets cannot take over or release its state. Unauthenticated sockets have a five-second authentication deadline; concurrent upgrades are capped at eight and upgrade attempts are throttled.
-- Exact Host and same-origin checks reject DNS-rebinding/cross-site browser requests. Only the selected IP and port work; aliases such as `localhost`, Bonjour names, and reverse proxies are not configured. Origin checks complement authentication; non-browser clients can spoof headers and still need the pairing secret.
+- Exact Host and same-origin checks reject DNS-rebinding/cross-site browser requests. The selected IP and this Mac's `.local` name are accepted on the configured port; `localhost`, other Bonjour names, and reverse proxies are not. Origin checks complement authentication; non-browser clients can spoof headers and still need the pairing secret.
 - Failed auth is limited to five attempts per source address and 20 globally per rolling minute, with bounded bookkeeping.
 - Payloads are limited to 4 KiB. Schemas, allowed keys/shortcuts/buttons, Unicode/control characters, finite numbers and numeric ranges are checked before dispatch. Arbitrary commands and client-specified OS keycodes are not supported.
 - A connection gets a new random epoch and strictly increasing sequence numbers. Duplicate/out-of-order, over-two-second-old, and implausibly future events close the connection before dispatch. No event from an old connection is accepted on a new one.
 - Input uses a 150-message/second limit (burst 200) plus a work budget of 300 operations/second (burst 500). Deletion is capped at 128 graphemes per edit, insertion at 512 UTF-16 units. The phone stops on congestion or unacknowledged input instead of building a delayed queue.
-- The foreground phone sends heartbeats. The Mac releases held input when the page pauses or after five seconds of silence, then closes the connection at the configured timeout. Disconnect and shutdown also release input owned by Recline.
+- The foreground phone sends a heartbeat every 100 ms so iPhone Wi-Fi stays awake between commands. The Mac releases held input when the page pauses or after five seconds of silence, then closes the connection at the configured timeout. Disconnect and shutdown also release input owned by Recline.
 - No typed text or session tokens are logged, persisted to disk, put in URLs, or sent to external services. aiohttp access logs are disabled. Pairing codes are intentionally displayed in the Mac app/QR window, or in the terminal when running from source. There are no third-party frontend assets or service workers.
 
 For an externally provisioned certificate instead of the generated local identity:
@@ -142,7 +144,7 @@ For an externally provisioned certificate instead of the generated local identit
 ./start.sh --host 192.168.1.25 --tls-cert /path/to/cert.pem --tls-key /path/to/key.pem
 ```
 
-Use a certificate trusted by the iPhone and valid for the selected IP. The frontend chooses `wss://` automatically. Custom-certificate provisioning/renewal remains your responsibility; automatic local renewal applies only to Recline-generated identities. Do not bypass browser certificate warnings. This app does not trust forwarded headers; connect directly to the selected interface.
+Use a certificate trusted by the iPhone and valid for the selected IP and, if you use it, this Mac's `.local` name. The frontend chooses `wss://` automatically. Custom-certificate provisioning/renewal remains your responsibility; automatic local renewal applies only to Recline-generated identities. Do not bypass browser certificate warnings. This app does not trust forwarded headers; connect directly to the selected interface.
 
 ## Tests
 
@@ -165,7 +167,7 @@ After upgrading an existing source environment, run `.venv/bin/python -m pip ins
 
 Keyboard construction checks require Accessibility to have already been granted; otherwise they skip. In this development environment, calling Quartz keyboard construction without that permission crashed the Python process, so the application checks permission before constructing native events. See [VALIDATION.md](VALIDATION.md) for the exact checks completed and the remaining hardware validation.
 
-Automated coverage includes token/code expiry, authentication limits, Host/Origin checks, one-controller ownership, strict validation, payload/work limits, duplicate/stale-event rejection, heartbeat, disconnect cleanup, reconnect epochs, native event construction/release paths, UTF-16 handling, grapheme differences, composition event order, autocorrection, empty-buffer deletion, context resets, gesture thresholds, batching, and congestion.
+Automated coverage includes token/code expiry, remembered pairing across restart, authentication limits, Host/Origin checks, one-controller ownership, strict validation, payload/work limits, duplicate/stale-event rejection, heartbeat, disconnect cleanup, reconnect epochs, native event construction/release paths, UTF-16 handling, grapheme differences, composition event order, autocorrection, empty-buffer deletion, context resets, gesture thresholds, batching, and congestion.
 
 ### Manual acceptance checks — requires a physical Mac and iPhone
 
@@ -316,7 +318,7 @@ Quit the old version before replacing the app. Reopen Recline to load the new me
 
 Make Preview or the browser active and position the Mac pointer over the image, PDF or webpage. On the phone trackpad, **spread two fingers to zoom in; pinch them together to zoom out**. Lift both fingers before changing to a scroll or page-navigation gesture. Existing Accessibility permission is sufficient; you do not need to enable macOS whole-screen Accessibility Zoom. The phone page itself stays at its normal scale.
 
-The frontend compares finger separation with centroid movement once per animation frame. Once enough movement identifies a pinch or pan, that mode stays locked until both fingers lift. This avoids pinch-triggered page navigation and zoom caused by ordinary scroll drift. A pinch has no momentum tail and produces no mouse click. Per-frame zoom deltas are bounded, with no delayed backlog. Typing, another control, a third finger, cancellation, backgrounding and disconnect end the magnification sequence. Old servers show an update message instead of receiving an unsupported command.
+The frontend compares finger separation with centroid movement on each touch sample. Once enough movement identifies a pinch or pan, that mode stays locked until both fingers lift. This avoids pinch-triggered page navigation and zoom caused by ordinary scroll drift. A pinch has no momentum tail and produces no mouse click. Per-frame zoom deltas are bounded, with no delayed backlog. Typing, another control, a third finger, cancellation, backgrounding and disconnect end the magnification sequence. Old servers show an update message instead of receiving an unsupported command.
 
 The Mac receives a real AppKit magnify gesture (begin/change/end/cancel) anchored at the cursor position where the pinch began, without keyboard shortcuts or Control-scroll. Native construction uses isolated Core Graphics gesture fields described in [WebKit's test SPI](https://github.com/WebKit/WebKit/blob/main/Tools/TestRunnerShared/spi/CoreGraphicsTestSPI.h). These fields are not a documented public Quartz gesture-construction API and may change with macOS. AppKit's [magnification property](https://developer.apple.com/documentation/appkit/nsevent/magnification) defines the fractional change. The optional non-posting test checks that the constructed CGEvents round-trip to `NSEventTypeMagnify`, correct magnification amounts and native phases. It does not establish live app behavior.
 

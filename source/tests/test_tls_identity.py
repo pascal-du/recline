@@ -53,6 +53,22 @@ class CertificateTests(unittest.TestCase):
         self.assertEqual(first.certificate_der, changed.certificate_der)
         self.assertNotEqual(first_leaf, self.data()["server_certificate"])
 
+    def test_local_name_is_added_without_replacing_the_trusted_root(self):
+        first = self.store.ensure("192.168.1.25")
+        first_leaf = self.data()["server_certificate"]
+        named = self.store.ensure("192.168.1.25", dns_names=("Pascals-MacBook-Pro.local",))
+        leaf = x509.load_pem_x509_certificate(self.data()["server_certificate"].encode())
+        names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        self.assertEqual(first.certificate_der, named.certificate_der)
+        self.assertNotEqual(first_leaf, self.data()["server_certificate"])
+        self.assertEqual(names.get_values_for_type(x509.DNSName), ["pascals-macbook-pro.local"])
+        moved = self.store.ensure("10.0.0.5", dns_names=("pascals-macbook-pro.local",))
+        moved_leaf = x509.load_pem_x509_certificate(self.data()["server_certificate"].encode())
+        moved_names = moved_leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        self.assertEqual(named.certificate_der, moved.certificate_der)
+        self.assertEqual(moved_names.get_values_for_type(x509.IPAddress)[0].compressed, "10.0.0.5")
+        self.assertEqual(moved_names.get_values_for_type(x509.DNSName), ["pascals-macbook-pro.local"])
+
     def test_leaf_renewal_reloads_existing_context_without_changing_phone_trust(self):
         first = self.store.ensure("192.168.1.25")
         first_leaf = self.data()["server_certificate"]

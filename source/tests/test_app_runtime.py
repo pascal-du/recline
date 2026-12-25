@@ -1,6 +1,7 @@
 """The menu app's lifecycle tests use loopback and mock input only."""
 import asyncio
 import json
+from pathlib import Path
 import socket
 import ssl
 import tempfile
@@ -14,6 +15,7 @@ import aiohttp
 
 from app_runtime import LocalServer, ServerSnapshot
 from controller import MockInputController
+from server import PairingStore
 from tls_identity import CertificateStore, CertificateError
 
 
@@ -39,7 +41,9 @@ class AppRuntimeTests(unittest.TestCase):
         self.port = free_port()
         self.temporary = tempfile.TemporaryDirectory()
         self.store = CertificateStore(self.temporary.name)
-        self.service = LocalServer("127.0.0.1", self.port, controller_factory=lambda: self.controller, certificate_store=self.store)
+        self.pairing = PairingStore(Path(self.temporary.name) / "pairing.json")
+        self.service = LocalServer("127.0.0.1", self.port, controller_factory=lambda: self.controller,
+                                   certificate_store=self.store, pairing_store=self.pairing)
 
     def tearDown(self):
         self.assertTrue(self.service.stop())
@@ -79,24 +83,27 @@ class AppRuntimeTests(unittest.TestCase):
             self.urlopen(request, timeout=2)
         self.assertEqual(error.exception.code, 401)
 
-    def test_restart_invalidates_the_previous_token(self):
+    def test_restart_keeps_the_previous_token(self):
         self.service.start()
         state = wait_phase(self.service)
         request = urllib.request.Request(state.url + "/pair", data=json.dumps({"code": state.code}).encode(),
                                          headers={"Origin": state.url, "Content-Type": "application/json"})
         with self.urlopen(request, timeout=2) as response:
             token = json.load(response)["token"]
+        saved = json.loads(self.pairing.path.read_text())
+        self.assertEqual(saved["schema"], 1)
+        self.assertNotIn(token, self.pairing.path.read_text())
         self.service.stop()
         self.service.start()
         state = wait_phase(self.service)
 
-        async def rejected():
+        async def accepted():
             async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=self.client_context())) as client:
                 async with client.ws_connect(state.url + "/ws", origin=state.url) as ws:
                     await ws.send_json({"type": "auth", "token": token})
-                    result = await ws.receive(timeout=2)
-                    self.assertEqual(result.data, 4001)
-        asyncio.run(rejected())
+                    ready = await ws.receive_json(timeout=2)
+                    self.assertEqual(ready["type"], "ready")
+        asyncio.run(accepted())
 
     def test_stop_with_authenticated_phone_releases_input_and_closes_connection(self):
         self.service.start()
@@ -187,7 +194,7 @@ class AppRuntimeTests(unittest.TestCase):
         self.assertFalse(self.controller.calls)
 
     def test_certificate_failure_has_no_http_fallback(self):
-        def broken(host):
+        def broken(host, context=None, dns_names=()):
             raise CertificateError("Certificate unavailable; no HTTP fallback")
         self.store.ensure = broken
         self.service.start()
@@ -211,3 +218,51 @@ class AppRuntimeTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as error:
                 self.urlopen(request, timeout=2)
             self.assertEqual(error.exception.code, 403)
+
+    def test_phone_url_uses_the_mac_local_name_on_lan_addresses(self):
+        self.service.hostname_resolver = lambda: "mac.local"
+        self.assertEqual(self.service._phone_identity("192.168.1.25"),
+                         ("mac.local", ("192.168.1.25",), ("mac.local",)))
+        self.assertEqual(self.service._phone_identity("127.0.0.1"), ("127.0.0.1", (), ()))
+
+    def test_auto_address_change_rebinds_and_keeps_pairing(self):
+        try:
+            from server import local_ip
+            lan = local_ip()
+            with socket.socket() as probe:
+                probe.bind((lan, 0))
+                port = probe.getsockname()[1]
+        except (OSError, RuntimeError, ValueError):
+            self.skipTest("LAN bind is unavailable")
+        self.service.stop()
+        current = [lan]
+        self.service = LocalServer(None, port, controller_factory=lambda: self.controller,
+                                   ip_resolver=lambda: current[0], hostname_resolver=lambda: "mac.local",
+                                   certificate_store=self.store, pairing_store=self.pairing)
+        self.service.start()
+        state = wait_phase(self.service)
+        self.assertEqual(state.url, f"https://mac.local:{port}")
+        ip_url = f"https://{lan}:{port}"
+        request = urllib.request.Request(ip_url + "/pair", data=json.dumps({"code": state.code}).encode(),
+                                         headers={"Origin": ip_url, "Content-Type": "application/json"})
+        with self.urlopen(request, timeout=2) as response:
+            token = json.load(response)["token"]
+        current[0] = "127.0.0.1"
+        deadline = time.monotonic() + 6
+        rebound = None
+        while time.monotonic() < deadline:
+            snapshot = self.service.snapshot()
+            if snapshot.phase == "running" and snapshot.url == f"https://127.0.0.1:{port}":
+                rebound = snapshot
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(rebound)
+
+        async def accepted():
+            context = ssl.create_default_context(cadata=ssl.DER_cert_to_PEM_cert(rebound.certificate_der))
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=context)) as client:
+                async with client.ws_connect(rebound.url + "/ws", origin=rebound.url) as ws:
+                    await ws.send_json({"type": "auth", "token": token})
+                    ready = await ws.receive_json(timeout=2)
+                    self.assertEqual(ready["type"], "ready")
+        asyncio.run(accepted())

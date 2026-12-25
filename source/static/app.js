@@ -14,8 +14,21 @@ if (pairingFragment.has("pair")) {
 const $ = id => document.getElementById(id);
 const field = $("typing"), pad = $("trackpad"), buffer = new TextBuffer();
 const controls = document.querySelectorAll("[data-key], [data-shortcut], [data-click], [data-gesture], #keyboard, #search, #reset-buffer");
-let token = null;
-try { token = sessionStorage.getItem("recline-token"); } catch { /* Memory-only also works. */ }
+const TOKEN_KEY = "recline-token";
+function readStoredToken() {
+  try {
+    const stored = localStorage.getItem(TOKEN_KEY);
+    if (stored) return stored;
+  } catch { /* Fall through to the older tab-scoped copy. */ }
+  try {
+    const legacy = sessionStorage.getItem(TOKEN_KEY);
+    if (!legacy) return null;
+    try { localStorage.setItem(TOKEN_KEY, legacy); } catch { /* Memory-only also works. */ }
+    try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* Optional. */ }
+    return legacy;
+  } catch { return null; }
+}
+let token = readStoredToken();
 let socket = null, authenticated = false, ready = false, epoch = "", sequence = 0, offset = 0;
 let reconnectTimer = null, retries = 0, lastHeard = 0, manual = false;
 let pageSuspended = false, resumeId = 0, awaitingResume = null, resumeRequestedAt = 0;
@@ -29,7 +42,7 @@ let sensitivity = 1.5, horizontalMode = "auto", oneFingerScroll = false;
 const points = new Map();
 let momentum = null, leftHold = null, tapSeries = null;
 const leftButton = document.querySelector("[data-click=left]");
-let gesture = null, frame = null, motion = { dx: 0, dy: 0 };
+let gesture = null, frame = null, motion = { dx: 0, dy: 0 }, holdMotion = false;
 const MAX_SCROLL_DELTA = 200; // Per-axis limit accepted by the Mac server.
 
 function status(label) {
@@ -38,7 +51,8 @@ function status(label) {
 function notice(text) { $("notice").textContent = text; }
 function saveToken(value) {
   token = value;
-  try { value ? sessionStorage.setItem("recline-token", value) : sessionStorage.removeItem("recline-token"); } catch { /* Memory-only. */ }
+  try { value ? localStorage.setItem(TOKEN_KEY, value) : localStorage.removeItem(TOKEN_KEY); } catch { /* Memory-only. */ }
+  try { sessionStorage.removeItem(TOKEN_KEY); } catch { /* Optional. */ }
 }
 function resetText(message = "") {
   clearTimeout(compositionTimer);
@@ -228,7 +242,7 @@ setInterval(() => {
   } else if (socket.bufferedAmount < 1024) {
     sendControl({ type: "ping" });
   }
-}, 1000);
+}, 100);
 function pausePage() {
   if (pageSuspended) return;
   pageSuspended = true;
@@ -258,7 +272,18 @@ function flushMotion() {
   flushThreeFinger();
   motion.dx = motion.dy = 0;
 }
-function queueFrame() { if (frame === null) frame = requestAnimationFrame(flushMotion); }
+// Send in the same turn as the touch sample. Waiting for the next animation
+// frame adds up to ~16 ms before the Mac sees cursor, scroll or pinch motion.
+// Pointer-driven multi-finger motion still waits one frame so both fingers can
+// update before the gesture is classified; iPhone Safari uses batched TouchEvents.
+function queueFrame() {
+  if (holdMotion) return;
+  if (!useTouchEvents && points.size > 1) {
+    if (frame === null) frame = requestAnimationFrame(flushMotion);
+    return;
+  }
+  flushMotion();
+}
 function nextClickCount(button) {
   const now = performance.now();
   const count = button === "left" && tapSeries && now - tapSeries.time <= 400 && tapSeries.count < 3 ? tapSeries.count + 1 : 1;
@@ -570,7 +595,14 @@ if (useTouchEvents) {
     if (event.cancelable) event.preventDefault();
     const touches = Array.from(event.touches).filter(touch => points.has(touch.identifier));
     for (const touch of touches) Object.assign(points.get(touch.identifier), { x: touch.clientX, y: touch.clientY });
-    for (const touch of touches) movePoint(asPoint(touch));
+    // Apply the full finger batch, then send once so two-finger motion stays combined.
+    holdMotion = true;
+    try {
+      for (const touch of touches) movePoint(asPoint(touch));
+    } finally {
+      holdMotion = false;
+    }
+    flushMotion();
   }, { passive: false });
   pad.addEventListener("touchend", event => {
     if (event.cancelable) event.preventDefault();

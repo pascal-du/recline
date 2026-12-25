@@ -9,11 +9,13 @@ import hashlib
 import ipaddress
 import json
 import math
+import os
 from pathlib import Path
 import re
 import secrets
 import ssl
 import subprocess
+import tempfile
 import time
 
 from aiohttp import web, WSMsgType
@@ -24,7 +26,6 @@ STATIC = Path(__file__).parent / "static"
 STATE = web.AppKey("state", object)
 MAX_MESSAGE = 4096
 PAIR_TTL = 120
-SESSION_TTL = 12 * 60 * 60
 CONNECTION_TIMEOUT_MINUTES = (1, 3, 5, 10, 15, 30, 60, 120, 240)
 DEFAULT_CONNECTION_TIMEOUT_MINUTES = CONNECTION_TIMEOUT_MINUTES[0]
 INPUT_RELEASE_SECONDS = 5
@@ -74,17 +75,69 @@ class FailedAuth:
         self.all.append(self.clock())
 
 
+def default_pairing_path():
+    return Path.home() / "Library/Application Support/Recline/pairing.json"
+
+
+class PairingStore:
+    """Persist only the paired phone's token hash. The raw token never touches disk."""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path is not None else default_pairing_path()
+
+    def load(self):
+        try:
+            if self.path.is_symlink() or not self.path.is_file() or self.path.stat().st_size > 4096:
+                return None
+            data = json.loads(self.path.read_text())
+            digest = data.get("token_hash")
+            if data.get("schema") != 1 or type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                return None
+            return bytes.fromhex(digest)
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+
+    def save(self, token_hash):
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path.parent.chmod(0o700)
+        payload = json.dumps({"schema": 1, "token_hash": token_hash.hex()}, separators=(",", ":")).encode()
+        fd, temporary = None, None
+        try:
+            fd, temporary = tempfile.mkstemp(prefix=".recline-pair-", dir=self.path.parent)
+            with os.fdopen(fd, "wb") as stream:
+                fd = None
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, self.path)
+            temporary = None
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if temporary is not None:
+                with suppress(OSError):
+                    os.unlink(temporary)
+
+    def clear(self):
+        with suppress(OSError):
+            if self.path.is_file() and not self.path.is_symlink():
+                self.path.unlink()
+
+
 class State:
-    def __init__(self, controller, authority, announce, clock, connection_timeout_minutes):
+    def __init__(self, controller, authority, announce, clock, connection_timeout_minutes, pairing_store=None,
+                 aliases=()):
         self.controller, self.authority = controller, authority
+        self.aliases = tuple(aliases)
         self.announce, self.clock = announce, clock
         self.connection_timeout_minutes = connection_timeout_minutes
+        self.pairing_store = pairing_store
         self.failures = FailedAuth(clock)
         self.handshakes = Bucket(5, 20, clock)
         self.active = None
         self.open_sockets = set()
-        self.token_hash = None
-        self.token_expires = 0
+        self.token_hash = pairing_store.load() if pairing_store is not None else None
         self.rotate_code()
 
     def rotate_code(self):
@@ -99,14 +152,23 @@ class State:
     def issue_token(self):
         token = secrets.token_urlsafe(32)
         self.token_hash = hashlib.sha256(token.encode()).digest()
-        self.token_expires = self.clock() + SESSION_TTL
+        if self.pairing_store is not None:
+            self.pairing_store.save(self.token_hash)
         self.rotate_code()  # Codes are one-use as well as short-lived.
         return token
+
+    def forget_token(self):
+        self.token_hash = None
+        if self.pairing_store is not None:
+            self.pairing_store.clear()
+
+    def allowed_hosts(self):
+        return {self.authority, *self.aliases}
 
     def valid_token(self, token):
         return (
             type(token) is str and re.fullmatch(r"[A-Za-z0-9_-]{43}", token) is not None
-            and self.token_hash is not None and self.clock() < self.token_expires
+            and self.token_hash is not None
             and secrets.compare_digest(hashlib.sha256(token.encode()).digest(), self.token_hash)
         )
 
@@ -243,14 +305,15 @@ def dispatch(controller, message):
 @web.middleware
 async def boundary(request, handler):
     state = request.app[STATE]
-    if request.headers.getall("Host", []) != [state.authority]:
+    hosts = request.headers.getall("Host", [])
+    if len(hosts) != 1 or hosts[0] not in state.allowed_hosts():
         raise web.HTTPForbidden(text="Invalid host")
     if request.path in {"/pair", "/ws"}:
-        expected_origin = f"{request.scheme}://{state.authority}"
+        expected_origin = f"{request.scheme}://{hosts[0]}"
         if request.headers.getall("Origin", []) != [expected_origin]:
             raise web.HTTPForbidden(text="Invalid origin")
     response = await handler(request)
-    websocket_origin = f"{'wss' if request.secure else 'ws'}://{state.authority}"
+    websocket_origin = f"{'wss' if request.secure else 'ws'}://{hosts[0]}"
     response.headers.update({
         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
@@ -281,7 +344,7 @@ async def pair(request):
         raise web.HTTPUnauthorized(text="Invalid or expired code. Check the current code on your Mac.")
     if state.active is not None:
         raise web.HTTPConflict(text="A controller is connected. Disconnect it first.")
-    return web.json_response({"token": state.issue_token(), "expires_in": SESSION_TTL})
+    return web.json_response({"token": state.issue_token()})
 
 
 async def websocket(request):
@@ -326,9 +389,6 @@ async def websocket(request):
             if incoming is not None and incoming.type in {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR}:
                 break
             now = state.clock()
-            if now >= state.token_expires:
-                await ws.close(code=4001, message=b"Pairing expired")
-                break
             if now - last_contact >= state.connection_timeout_minutes() * 60:
                 await ws.close(code=4008, message=b"Connection timed out")
                 break
@@ -362,8 +422,7 @@ async def websocket(request):
                     continue
                 if kind == "unpair":
                     fields(message, {"type"})
-                    state.token_hash = None
-                    state.token_expires = 0
+                    state.forget_token()
                     await ws.close(code=1000, message=b"Pairing forgotten")
                     break
                 cost = validate_event(message, epoch, next_seq, time.time() * 1000)
@@ -429,9 +488,10 @@ async def shutdown(app):
 
 
 def create_app(controller, authority="127.0.0.1:8765", announce=lambda code: None, clock=time.monotonic,
-               connection_timeout_minutes=lambda: DEFAULT_CONNECTION_TIMEOUT_MINUTES):
+               connection_timeout_minutes=lambda: DEFAULT_CONNECTION_TIMEOUT_MINUTES, pairing_store=None,
+               aliases=()):
     app = web.Application(client_max_size=MAX_MESSAGE, middlewares=[boundary])
-    app[STATE] = State(controller, authority, announce, clock, connection_timeout_minutes)
+    app[STATE] = State(controller, authority, announce, clock, connection_timeout_minutes, pairing_store, aliases)
     for route in ("/", "/style.css", "/app.js", "/text-sync.js", "/scroll-physics.js"):
         app.router.add_get(route, serve_file)
     app.router.add_post("/pair", pair)
@@ -447,6 +507,27 @@ def private_ipv4(value):
     if not any(address in ipaddress.ip_network(network) for network in networks):
         raise ValueError("Choose a private interface IPv4 address, not 0.0.0.0 or a public IP.")
     return str(address)
+
+
+HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def local_hostname():
+    """Return this Mac's Bonjour name, which stays stable when the Wi-Fi IP changes."""
+    try:
+        found = subprocess.run(["/usr/sbin/scutil", "--get", "LocalHostName"],
+                               capture_output=True, text=True, timeout=2, check=True)
+        label = found.stdout.strip()
+        if HOST_LABEL.fullmatch(label):
+            return label.lower() + ".local"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def authority_for(host, port, tls=True):
+    default = 443 if tls else 80
+    return host if port == default else f"{host}:{port}"
 
 
 def local_ip():
@@ -500,13 +581,14 @@ def main():
     try:
         host = private_ipv4(args.host) if args.host else local_ip()
         tls = None
+        hostname = None if ipaddress.IPv4Address(host).is_loopback else local_hostname()
         if args.tls_cert:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             tls.minimum_version = ssl.TLSVersion.TLSv1_2
             tls.load_cert_chain(args.tls_cert, args.tls_key)
         elif not args.http:
             from tls_identity import CertificateStore, certificate_profile
-            identity = CertificateStore(args.certificate_dir).ensure(host)
+            identity = CertificateStore(args.certificate_dir).ensure(host, dns_names=(hostname,) if hostname else ())
             tls = identity.context
             print(f"HTTPS certificate: {identity.name}\nSHA-256: {identity.fingerprint}", flush=True)
             if args.export_profile:
@@ -518,8 +600,12 @@ def main():
     except (ValueError, RuntimeError, OSError) as exc:
         parser.exit(1, f"{exc}\n")
     scheme = "https" if tls else "http"
-    authority = host if args.port == (443 if tls else 80) else f"{host}:{args.port}"
+    phone_host = hostname or host
+    authority = authority_for(phone_host, args.port, tls=bool(tls))
+    aliases = () if phone_host == host else (authority_for(host, args.port, tls=bool(tls)),)
     print(f"\nOpen on your iPhone: {scheme}://{authority}", flush=True)
+    if aliases:
+        print(f"If that name does not resolve, use {scheme}://{aliases[0]}", flush=True)
     if not tls:
         print("Unencrypted LAN traffic. Use trusted private Wi-Fi only; never expose this port to the internet.", flush=True)
     if args.dry_run:
@@ -528,7 +614,7 @@ def main():
     def announce(code):
         print(f"Pairing code: {code}  (valid {PAIR_TTL}s; one use)", flush=True)
 
-    app = create_app(controller, authority, announce)
+    app = create_app(controller, authority, announce, pairing_store=PairingStore(), aliases=aliases)
     # Access logging stays disabled: no payloads, tokens, or query strings logged.
     web.run_app(app, host=host, port=args.port, ssl_context=tls, access_log=None, print=None, shutdown_timeout=2)
 

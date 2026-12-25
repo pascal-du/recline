@@ -152,13 +152,16 @@ async function harness(horizontal = "scroll", touchInput = false, options = {}) 
       this.emit("message", { data: JSON.stringify({ type: "ready", epoch: `epoch-${FakeSocket.instances.length}`, time: Date.now(), protocol: 6 }) });
     }
   }
-  const storage = new Map([["recline-token", "test-token"]]);
+  const sessionToken = options.legacySessionToken || (options.storageDenied && options.token !== null ? (options.token || "test-token") : null);
+  const session = new Map(sessionToken ? [["recline-token", sessionToken]] : []);
   install("document", doc); install("window", win); install("location", { protocol: options.protocol || "http:", host: "127.0.0.1:8765", hash: options.hash || "", pathname: "/", search: "" });
-  install("sessionStorage", { getItem: key => storage.get(key), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) });
+  install("sessionStorage", { getItem: key => session.get(key) ?? null, setItem: (k, v) => session.set(k, v), removeItem: k => session.delete(k) });
   const preferences = new Map([["recline-horizontal-mode", horizontal], ["recline-one-finger-scroll", options.oneFingerScroll || "false"]]);
+  if (!options.storageDenied && options.token !== null) preferences.set("recline-token", options.token || "test-token");
   install("localStorage", {
     getItem: key => { if (options.storageDenied) throw new Error("Storage denied"); return preferences.get(key) ?? null; },
     setItem: (key, value) => { if (options.storageDenied) throw new Error("Storage denied"); preferences.set(key, value); },
+    removeItem: key => { if (options.storageDenied) throw new Error("Storage denied"); preferences.delete(key); },
   });
   install("WebSocket", FakeSocket);
   if (options.hash) install("fetch", async (url, init) => {
@@ -167,7 +170,7 @@ async function harness(horizontal = "scroll", touchInput = false, options = {}) 
   });
   install("setTimeout", (fn, delay) => { const id = ++timerId; timeouts.set(id, { fn, delay }); return id; });
   install("clearTimeout", id => timeouts.delete(id));
-  install("setInterval", fn => { const id = ++timerId; intervals.set(id, fn); return id; });
+  install("setInterval", (fn, delay) => { const id = ++timerId; intervals.set(id, { fn, delay }); return id; });
   install("requestAnimationFrame", fn => { const id = ++timerId; frames.set(id, fn); return id; });
   install("cancelAnimationFrame", id => frames.delete(id));
   await import(`../static/app.js?test=${round++}`);
@@ -300,7 +303,7 @@ test("a hidden page pauses input and resumes the same connection after the Mac a
     h.doc.emit("visibilitychange");
     h.win.emit("pagehide");
     h.advance(30_000);
-    for (const fn of h.intervals.values()) fn();
+    for (const { fn } of h.intervals.values()) fn();
     assert.equal(socket.readyState, h.FakeSocket.OPEN);
     assert.deepEqual(socket.sent.map(message => message.type), ["auth", "edit", "pause"]);
     assert.equal(h.get("typing").value, ANCHOR);
@@ -345,10 +348,9 @@ test("tap thresholds, frame batching, two-finger tap/scroll and cancelled gestur
     pad.emit("pointerdown", point(1, 10, 10)); pad.emit("pointermove", point(1, 12, 11));
     pad.emit("pointerup", point(1, 12, 11)); assert.equal(h.events().at(-1).button, "left");
     pad.emit("pointerdown", point(1, 10, 10)); pad.emit("pointermove", point(1, 20, 10));
-    pad.emit("pointermove", point(1, 30, 10)); assert.equal(h.events().length, 1);
-    h.frame(); assert.equal(h.events().at(-1).type, "move");
-    assert.equal(h.events().at(-1).dx, 30); // two 10px deltas × 1.5
-    pad.emit("pointerup", point(1, 30, 10)); assert.equal(h.events().length, 2);
+    pad.emit("pointermove", point(1, 30, 10));
+    assert.deepEqual(h.events().slice(1).map(event => [event.type, event.dx]), [["move", 15], ["move", 15]]);
+    pad.emit("pointerup", point(1, 30, 10)); assert.equal(h.events().length, 3);
     pad.emit("pointerdown", point(1, 10, 10)); pad.emit("pointerdown", point(2, 30, 10));
     pad.emit("pointerup", point(1, 10, 10)); pad.emit("pointerup", point(2, 30, 10));
     assert.equal(h.events().at(-1).button, "right");
@@ -637,8 +639,9 @@ test("Safari touch scroll still produces momentum and touchcancel stops queued g
     pad.emit("touchstart", { changedTouches: three, touches: three });
     const move = three.map(t => touch(t.identifier, t.clientX, 50));
     pad.emit("touchmove", { changedTouches: move, touches: move });
+    const sent = h.events().length;
     pad.emit("touchcancel"); h.frame();
-    assert.ok(h.events().every(e => e.type !== "gesture"));
+    assert.equal(h.events().length, sent);
     assert.match(h.get("gesture-feedback").textContent, /iOS cancelled/);
     assert.equal(h.frameCount, 0);
   } finally { h.restore(); }
@@ -823,6 +826,7 @@ test("QR fragment is removed before auto-pairing, with leading-zero codes preser
     assert.deepEqual(h.pairRequests, [{ url: "/pair", code: "012345", historyCleared: true }]);
     assert.equal(h.socket.sent[0].type, "auth");
     assert.equal(h.socket.sent[0].token, "qr-test-token");
+    assert.equal(h.preferences.get("recline-token"), "qr-test-token");
     assert.equal(h.get("pairing").hidden, true);
     assert.equal(h.get("code").value, "");
     assert.equal(h.events().length, 0);
@@ -1034,7 +1038,7 @@ test("mode changes, cancellation and reconnect discard unfinished one-finger scr
       const pad = h.get("trackpad");
       pad.emit("pointerdown", singlePoint(100, 100));
       pad.emit("pointermove", singlePoint(120, 110)); h.frame();
-      pad.emit("pointermove", singlePoint(140, 120)); // Unsent delta.
+      pad.emit("pointermove", singlePoint(140, 120));
       if (action === "switch") h.get("one-finger-scroll").emit("click");
       else if (action === "background") {
         h.doc.hidden = true; h.doc.emit("visibilitychange");
@@ -1172,6 +1176,45 @@ test("Automatic mode changes and backgrounding end pan momentum without replay",
   }
 });
 
+test("foreground keepalive is frequent enough to keep iPhone Wi-Fi awake", async () => {
+  const h = await harness();
+  try {
+    assert.equal([...h.intervals.values()][0].delay, 100);
+    const before = h.socket.sent.length;
+    for (const { fn } of h.intervals.values()) fn();
+    assert.equal(h.socket.sent.at(-1).type, "ping");
+    assert.equal(h.socket.sent.length, before + 1);
+  } finally { h.restore(); }
+});
+
+test("trackpad motion is sent immediately without waiting for an animation frame", async () => {
+  const h = await harness();
+  try {
+    const pad = h.get("trackpad");
+    const point = (x, y) => ({ pointerId: 1, pointerType: "touch", clientX: x, clientY: y });
+    pad.emit("pointerdown", point(10, 10));
+    pad.emit("pointermove", point(30, 10));
+    assert.equal(h.events().at(-1).type, "move");
+    assert.equal(h.events().at(-1).dx, 30);
+    assert.equal(h.frameCount, 0);
+    pad.emit("pointerup", point(30, 10));
+  } finally { h.restore(); }
+});
+
+test("Safari touch batches send scroll immediately without waiting for an animation frame", async () => {
+  const h = await harness("scroll", true);
+  try {
+    const pad = h.get("trackpad"), start = [touch(0, 100, 100), touch(1, 180, 100)];
+    pad.emit("touchstart", { changedTouches: start, touches: start });
+    const moved = start.map(t => touch(t.identifier, t.clientX, 130));
+    pad.emit("touchmove", { changedTouches: moved, touches: moved });
+    assert.equal(h.events().at(-1).type, "scroll");
+    assert.equal(h.events().at(-1).dy, 30);
+    assert.equal(h.frameCount, 0);
+    pad.emit("touchend", { changedTouches: moved, touches: [] });
+  } finally { h.restore(); }
+});
+
 test("Automatic falls back to scrolling on old servers and one-finger scrolling never routes to navigation", async () => {
   const h = await harness("auto", false, { oneFingerScroll: "true" });
   try {
@@ -1182,5 +1225,32 @@ test("Automatic falls back to scrolling on old servers and one-finger scrolling 
     swipe.move(70, 0); swipe.lift(70, 0); h.frame();
     assert.match(h.get("gesture-feedback").textContent, /automatic scroll\/navigation/);
     assert.ok(h.events().slice(before).every(e => e.type === "scroll"));
+  } finally { h.restore(); }
+});
+
+test("a remembered localStorage token reconnects without showing pairing", async () => {
+  const h = await harness("scroll", false, { token: "remembered-token" });
+  try {
+    assert.equal(h.socket.sent[0].type, "auth");
+    assert.equal(h.socket.sent[0].token, "remembered-token");
+    assert.equal(h.get("pairing").hidden, true);
+    assert.equal(h.preferences.get("recline-token"), "remembered-token");
+  } finally { h.restore(); }
+});
+
+test("legacy sessionStorage tokens migrate into localStorage", async () => {
+  const h = await harness("scroll", false, { token: null, legacySessionToken: "legacy-token" });
+  try {
+    assert.equal(h.socket.sent[0].token, "legacy-token");
+    assert.equal(h.preferences.get("recline-token"), "legacy-token");
+  } finally { h.restore(); }
+});
+
+test("forgetting pairing removes the persisted phone token", async () => {
+  const h = await harness();
+  try {
+    h.get("forget").emit("click");
+    assert.equal(h.preferences.has("recline-token"), false);
+    assert.equal(h.socket.sent.at(-1).type, "unpair");
   } finally { h.restore(); }
 });
