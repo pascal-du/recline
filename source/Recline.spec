@@ -19,8 +19,8 @@ app = BUNDLE(coll, name='Recline.app', icon=str(root / 'assets' / 'Recline.icns'
              bundle_identifier='local.recline.remote',
              info_plist={
                  'CFBundleDisplayName': 'Recline',
-                 'CFBundleShortVersionString': '1.2.0',
-                 'CFBundleVersion': '4',
+                 'CFBundleShortVersionString': '1.3.0',
+                 'CFBundleVersion': '5',
                  'LSUIElement': True,
                  'NSHighResolutionCapable': True,
                  'LSMinimumSystemVersion': '12.0',
